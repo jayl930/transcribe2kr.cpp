@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,17 @@ struct cli_params {
     bool                     print_words = false;
     bool                     no_prints   = false;
     bool                     print_timings = true;
+    // (Tact fork)
+    bool                     guard       = false;
+    bool                     guard_split = true;
+    int                      temp_steps  = 3;
+    float                    guard_cr    = 2.4f;
+    float                    guard_wps   = 5.0f;
+    float                    max_tps     = 0.0f;
+    unsigned                 seed        = 0;
+    std::vector<double>      chunk_bounds;
+    std::vector<std::string> hotwords;
+    float                    hotword_bias = 8.0f;
 };
 
 static void usage(const char * argv0) {
@@ -64,6 +76,17 @@ static void usage(const char * argv0) {
             "  -ovtt                    write FILE.vtt (needs word timestamps)\n"
             "  -of, --output-file PFX   output path prefix (default: the input path)\n"
             "  -pw, --print-words       print the timed words\n"
+            "Tact fork:\n"
+            "  --guard                  detect repetition loops per chunk and repair them\n"
+            "  --no-guard-split         do not split looping chunks (temperature fallback, then trim)\n"
+            "  --guard-temps N          temperature fallback retries, 0.2 apart (3)\n"
+            "  --guard-cr X             compression-ratio threshold (2.4, 0: off)\n"
+            "  --guard-wps X            words/s threshold in a 3 s window (5.0, 0: off)\n"
+            "  --max-tps X              stop decoding a chunk at X tokens per second of audio (0: off)\n"
+            "  --seed N                 temperature sampling seed (0)\n"
+            "  --hotword WORD           favour this word or name while decoding (repeatable)\n"
+            "  --hotword-bias X         log-prob reward for a whole hotword (8.0)\n"
+            "  --chunks FILE            transcribe only these chunks: lines \"t0 t1\" in seconds\n"
             "  -np, --no-prints         only print the transcript\n"
             "  -h,  --help\n",
             argv0);
@@ -147,6 +170,36 @@ static bool parse_args(int argc, char ** argv, cli_params & p) {
             p.out_prefix = next("--output-file");
         } else if (a == "-pw" || a == "--print-words") {
             p.print_words = true;
+        } else if (a == "--guard") {
+            p.guard = true;
+        } else if (a == "--no-guard-split") {
+            p.guard_split = false;
+        } else if (a == "--guard-temps") {
+            p.temp_steps = atoi(next("--guard-temps"));
+        } else if (a == "--guard-cr") {
+            p.guard_cr = (float) atof(next("--guard-cr"));
+        } else if (a == "--guard-wps") {
+            p.guard_wps = (float) atof(next("--guard-wps"));
+        } else if (a == "--max-tps") {
+            p.max_tps = (float) atof(next("--max-tps"));
+        } else if (a == "--seed") {
+            p.seed = (unsigned) atoi(next("--seed"));
+        } else if (a == "--hotword") {
+            p.hotwords.push_back(next("--hotword"));
+        } else if (a == "--hotword-bias") {
+            p.hotword_bias = (float) atof(next("--hotword-bias"));
+        } else if (a == "--chunks") {
+            FILE * f = fopen(next("--chunks"), "r");
+            if (!f) {
+                fprintf(stderr, "error: cannot read the chunks file\n");
+                return false;
+            }
+            double t0, t1;
+            while (fscanf(f, "%lf %lf", &t0, &t1) == 2) {
+                p.chunk_bounds.push_back(t0);
+                p.chunk_bounds.push_back(t1);
+            }
+            fclose(f);
         } else if (a == "-np" || a == "--no-prints") {
             p.no_prints = true;
         } else if (!a.empty() && a[0] == '-') {
@@ -303,6 +356,22 @@ int main(int argc, char ** argv) {
     fp.beam_size       = p.beam_size;
     fp.length_penalty  = p.length_penalty;
     fp.n_threads       = p.n_threads;
+    fp.loop_guard              = p.guard;
+    fp.guard_split             = p.guard_split;
+    fp.guard_temperature_steps = p.temp_steps;
+    fp.guard_compression_ratio = p.guard_cr;
+    fp.guard_max_words_per_s   = p.guard_wps;
+    fp.max_tokens_per_s        = p.max_tps;
+    fp.seed                    = p.seed;
+    fp.chunk_bounds            = p.chunk_bounds.empty() ? nullptr : p.chunk_bounds.data();
+    fp.n_chunk_bounds          = (int) p.chunk_bounds.size() / 2;
+    std::vector<const char *> hot;
+    for (const auto & h : p.hotwords) {
+        hot.push_back(h.c_str());
+    }
+    fp.hotwords     = hot.empty() ? nullptr : hot.data();
+    fp.n_hotwords   = (int) hot.size();
+    fp.hotword_bias = p.hotword_bias;
 
     int rc = 0;
     for (const auto & file : p.files) {
@@ -355,18 +424,24 @@ int main(int argc, char ** argv) {
             j += "  \"language\": \"" + json_escape(p.language) + "\",\n";
             j += "  \"segments\": [";
             for (int i = 0; i < t2_full_n_segments(ctx); ++i) {
-                char buf[128];
-                snprintf(buf, sizeof(buf), "%s\n    {\"start\": %.3f, \"end\": %.3f, \"text\": \"", i ? "," : "",
-                         t2_full_get_segment_t0(ctx, i), t2_full_get_segment_t1(ctx, i));
+                char buf[320];
+                const float slp = t2_full_get_segment_avg_logprob(ctx, i);
+                snprintf(buf, sizeof(buf), "%s\n    {\"start\": %.3f, \"end\": %.3f, \"n_tokens\": %d, \"avg_logprob\": %s, "
+                         "\"flags\": %d, \"needs_review\": %s, \"text\": \"", i ? "," : "",
+                         t2_full_get_segment_t0(ctx, i), t2_full_get_segment_t1(ctx, i), t2_full_n_tokens(ctx, i),
+                         std::isnan(slp) ? "null" : std::to_string(slp).c_str(), t2_full_get_segment_flags(ctx, i),
+                         t2_full_get_segment_needs_review(ctx, i) ? "true" : "false");
                 j += buf;
                 j += json_escape(t2_full_get_segment_text(ctx, i));
                 j += "\"}";
             }
             j += "\n  ],\n  \"words\": [";
             for (int i = 0; i < n_words; ++i) {
-                char buf[128];
-                snprintf(buf, sizeof(buf), "%s\n    {\"start\": %.2f, \"end\": %.2f, \"text\": \"", i ? "," : "",
-                         t2_full_get_word_t0(ctx, i), t2_full_get_word_t1(ctx, i));
+                char buf[320];
+                const float wlp = t2_full_get_word_avg_logprob(ctx, i);
+                snprintf(buf, sizeof(buf), "%s\n    {\"start\": %.2f, \"end\": %.2f, \"segment\": %d, \"logprob\": %s, \"text\": \"",
+                         i ? "," : "", t2_full_get_word_t0(ctx, i), t2_full_get_word_t1(ctx, i),
+                         t2_full_get_word_segment(ctx, i), std::isnan(wlp) ? "null" : std::to_string(wlp).c_str());
                 j += buf;
                 j += json_escape(t2_full_get_word_text(ctx, i));
                 j += "\"}";

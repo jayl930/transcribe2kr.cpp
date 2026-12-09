@@ -92,6 +92,34 @@ struct t2_full_params {
     void *               progress_user_data;
     t2_segment_callback  segment_callback;
     void *               segment_user_data;
+
+    // ---- Tact fork additions (greedy decoding only) ----
+    bool           loop_guard;              // detect repetition loops per chunk and repair them (false)
+    float          guard_compression_ratio; // zlib ratio of a chunk's text above this = loop (2.4; <= 0: off)
+    float          guard_max_words_per_s;   // words/s inside any 3 s window above this = loop (5.0; <= 0: off)
+    int            guard_temperature_steps; // temperature fallback retries 0.2 apart (3: 0.2, 0.4, 0.6; 0: off)
+    bool           guard_split;             // still looping: split the chunk at its quietest point near the
+                                            // middle and transcribe both halves again (true)
+    float          max_tokens_per_s;        // stop decoding a chunk at this many tokens per second of audio (0: off)
+    unsigned int   seed;                    // temperature sampling seed (0)
+    const double * chunk_bounds;            // optional caller-chosen chunks: n_chunk_bounds pairs (t0, t1) in
+    int            n_chunk_bounds;          // seconds; audio outside them is skipped, longer ones are split
+    const char * const * hotwords;          // optional words/names to favour while decoding (greedy only)
+    int            n_hotwords;
+    float          hotword_bias;            // log-prob reward for a whole hotword, spread over its tokens (8.0)
+};
+
+// segment flags (Tact fork): what the loop guard detected and what it did
+enum t2_segment_flag {
+    T2_SEG_WORD_RUN    = 1 << 0,  // the same word >= 5 times in a row
+    T2_SEG_BLOCK       = 1 << 1,  // an 8-word block seen >= 3 times
+    T2_SEG_TOKEN_REP   = 1 << 2,  // a token block repeated back to back >= 4 times over >= 12 tokens
+    T2_SEG_COMPRESSION = 1 << 3,  // text compresses too well
+    T2_SEG_DENSITY     = 1 << 4,  // too many words per second
+    T2_SEG_LENGTH      = 1 << 5,  // hit the token cap or the max length
+    T2_SEG_TEMPERATURE = 1 << 8,  // repaired by temperature fallback
+    T2_SEG_SPLIT       = 1 << 9,  // this segment is half of a chunk that was split and redone
+    T2_SEG_TRIMMED     = 1 << 10, // repeats were cut down to one copy (the speech under them may be lost)
 };
 
 T2_API struct t2_context_params t2_context_default_params(void);
@@ -120,12 +148,21 @@ T2_API double       t2_full_get_segment_t0(struct t2_context * ctx, int i_segmen
 T2_API double       t2_full_get_segment_t1(struct t2_context * ctx, int i_segment);
 T2_API int          t2_full_n_tokens(struct t2_context * ctx, int i_segment);      // generated tokens (no prompt)
 T2_API int          t2_full_get_token_id(struct t2_context * ctx, int i_segment, int i_token);
+// (Tact fork) log-probability of each generated token (greedy decoding; NAN otherwise), their mean per
+// segment, the guard flags of a segment, and whether a person should check it (any loop was detected)
+T2_API float        t2_full_get_token_logprob(struct t2_context * ctx, int i_segment, int i_token);
+T2_API float        t2_full_get_segment_avg_logprob(struct t2_context * ctx, int i_segment);
+T2_API int          t2_full_get_segment_flags(struct t2_context * ctx, int i_segment);
+T2_API bool         t2_full_get_segment_needs_review(struct t2_context * ctx, int i_segment);
 
 // words with timestamps (when params.timestamps != T2_TIMESTAMPS_NONE)
 T2_API int          t2_full_n_words(struct t2_context * ctx);
 T2_API const char * t2_full_get_word_text(struct t2_context * ctx, int i_word);
 T2_API double       t2_full_get_word_t0(struct t2_context * ctx, int i_word); // seconds
 T2_API double       t2_full_get_word_t1(struct t2_context * ctx, int i_word);
+// (Tact fork) mean token log-probability of a word (NAN if its tokens could not be matched) and its segment
+T2_API float        t2_full_get_word_avg_logprob(struct t2_context * ctx, int i_word);
+T2_API int          t2_full_get_word_segment(struct t2_context * ctx, int i_word);
 // words that could not be aligned (e.g. text past the end of the audio in t2_align)
 T2_API int          t2_full_n_unaligned_words(struct t2_context * ctx);
 T2_API const char * t2_full_get_unaligned_word_text(struct t2_context * ctx, int i);

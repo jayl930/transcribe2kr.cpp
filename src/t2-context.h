@@ -19,6 +19,8 @@ struct t2_segment {
     double               t0 = 0.0;
     double               t1 = 0.0;
     std::vector<int32_t> tokens; // generated tokens (no prompt, no eos)
+    std::vector<float>   logprobs; // (Tact fork) per token, empty if unknown
+    int                  flags = 0;
 };
 
 struct t2_context {
@@ -31,6 +33,8 @@ struct t2_context {
     std::string                text;
     std::vector<t2_segment>    segments;
     std::vector<t2_timed_word> words;
+    std::vector<float>         word_logprob; // (Tact fork) parallel to words
+    std::vector<int>           word_segment;
     std::vector<std::string>   unaligned;
     std::string                align_error;
     bool                       has_align_error = false;

@@ -19,6 +19,7 @@
 #include "t2-align.h"
 #include "t2-audio.h"
 #include "t2-common.h"
+#include "t2-guard.h"
 #include "t2-mel.h"
 #include "t2-model.h"
 #include "t2-tokenizer.h"
@@ -32,6 +33,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -63,6 +65,18 @@ struct t2_full_params t2_full_default_params(void) {
     p.progress_user_data = nullptr;
     p.segment_callback   = nullptr;
     p.segment_user_data  = nullptr;
+    p.loop_guard              = false;
+    p.guard_compression_ratio = 2.4f;
+    p.guard_max_words_per_s   = 5.0f;
+    p.guard_temperature_steps = 3;
+    p.guard_split             = true;
+    p.max_tokens_per_s        = 0.0f;
+    p.seed                    = 0;
+    p.chunk_bounds            = nullptr;
+    p.n_chunk_bounds          = 0;
+    p.hotwords                = nullptr;
+    p.n_hotwords              = 0;
+    p.hotword_bias            = 8.0f;
     return p;
 }
 
@@ -138,6 +152,8 @@ static void reset_results(t2_context * ctx) {
     ctx->text.clear();
     ctx->segments.clear();
     ctx->words.clear();
+    ctx->word_logprob.clear();
+    ctx->word_segment.clear();
     ctx->unaligned.clear();
     ctx->align_error.clear();
     ctx->has_align_error = false;
@@ -451,6 +467,484 @@ static bool no_space_language(const std::string & language, const std::vector<st
     return t2_is_cj_script(unspaced);
 }
 
+// ---------------------------------------------------------------------------
+// (Tact fork) greedy path with per-token log-probs, temperature sampling, a per-chunk token cap,
+// caller-chosen chunks and the repetition-loop guard
+// ---------------------------------------------------------------------------
+
+// hotword prefix trie over decoder tokens; every edge carries the per-token reward
+struct hot_trie {
+    std::vector<std::vector<std::pair<int32_t, int>>> next; // node -> (token, child)
+    std::vector<float>                                reward; // per-token reward of the edges into a node
+    hot_trie() { next.emplace_back(); reward.push_back(0.0f); }
+    bool empty() const { return next[0].empty(); }
+    int child(int node, int32_t tok) const {
+        for (const auto & e : next[node]) {
+            if (e.first == tok) {
+                return e.second;
+            }
+        }
+        return -1;
+    }
+    void add(const std::vector<int32_t> & toks, float bias) {
+        int node = 0;
+        const float r = bias / (float) toks.size();
+        for (int32_t t : toks) {
+            int c = child(node, t);
+            if (c < 0) {
+                c = (int) next.size();
+                next.emplace_back();
+                reward.push_back(r);
+                next[node].push_back({ t, c });
+            }
+            reward[c] = std::max(reward[c], r);
+            node = c;
+        }
+    }
+};
+
+// Like t2_greedy_decode, plus: per-sequence max length, temperature sampling (temperature > 0), the
+// log-probability (temperature 1) of every chosen token, and whether a sequence stopped at its max length.
+static int greedy_decode_ex(t2_context * ctx, const std::vector<int32_t> & prompt, const std::vector<int> & max_len,
+                            int n_seq, const std::vector<bool> & skip, float temperature, std::mt19937 & rng,
+                            std::vector<std::vector<int32_t>> & generated, std::vector<std::vector<float>> & lps,
+                            std::vector<bool> & hit_len, const hot_trie * trie = nullptr) {
+    auto & rt    = ctx->rt;
+    auto & model = ctx->model;
+    const int n_vocab = model.hp.n_vocab;
+
+    generated.assign(n_seq, {});
+    lps.assign(n_seq, {});
+    hit_len.assign(n_seq, false);
+    std::vector<int32_t> input;
+    for (int s = 0; s < n_seq; ++s) {
+        input.insert(input.end(), prompt.begin(), prompt.end());
+    }
+    std::vector<float> logits;
+    if (!t2_decode(rt, model, input.data(), (int) prompt.size(), 0, n_seq, logits)) {
+        return -1;
+    }
+    std::vector<bool> done = skip;
+    int n_past = (int) prompt.size();
+    int n_active_seq = n_seq;
+    std::vector<double> w;
+    std::vector<std::vector<int>> active(n_seq); // hotword trie nodes reached by each sequence
+    const bool hot = trie && !trie->empty();
+    while (true) {
+        input.assign(n_active_seq, ctx->vocab.eos_id);
+        for (int s = 0; s < n_active_seq; ++s) {
+            if (done[s]) {
+                continue;
+            }
+            const float * l  = logits.data() + (size_t) s * n_vocab;
+            const int32_t am = (int32_t) (std::max_element(l, l + n_vocab) - l);
+            const float   mx = l[am];
+            double sum = 0.0;
+            for (int v = 0; v < n_vocab; ++v) {
+                sum += std::exp((double) (l[v] - mx));
+            }
+            const float lse = mx + (float) std::log(sum);
+            int32_t next = am;
+            // hotword rewards: tokens that start a hotword or continue one in progress
+            std::vector<std::pair<int32_t, float>> bonus;
+            if (hot) {
+                auto add_from = [&](int node) {
+                    for (const auto & e : trie->next[node]) {
+                        bonus.push_back({ e.first, trie->reward[e.second] });
+                    }
+                };
+                add_from(0);
+                for (int nd : active[s]) {
+                    add_from(nd);
+                }
+                float best = l[am] - lse;
+                for (const auto & b : bonus) {
+                    const float sc = l[b.first] - lse + b.second;
+                    if (sc > best) {
+                        best = sc;
+                        next = b.first;
+                    }
+                }
+            }
+            if (temperature > 0.0f) {
+                w.resize(n_vocab);
+                for (int v = 0; v < n_vocab; ++v) {
+                    w[v] = std::exp((double) (l[v] - mx) / temperature);
+                }
+                for (const auto & b : bonus) {
+                    w[b.first] *= std::exp((double) b.second / temperature);
+                }
+                std::discrete_distribution<int> dist(w.begin(), w.end());
+                next = (int32_t) dist(rng);
+            }
+            if (hot) {
+                std::vector<int> na;
+                for (int nd : active[s]) {
+                    const int c = trie->child(nd, next);
+                    if (c >= 0) {
+                        na.push_back(c);
+                    }
+                }
+                const int c0 = trie->child(0, next);
+                if (c0 >= 0) {
+                    na.push_back(c0);
+                }
+                active[s].swap(na);
+            }
+            if (next == ctx->vocab.eos_id) {
+                done[s] = true;
+                continue;
+            }
+            generated[s].push_back(next);
+            lps[s].push_back(l[next] - lse);
+            input[s] = next;
+            if (n_past + 1 >= max_len[s]) {
+                done[s]    = true;
+                hit_len[s] = true;
+            }
+        }
+        while (n_active_seq > 0 && done[n_active_seq - 1]) {
+            --n_active_seq;
+        }
+        if (n_active_seq == 0) {
+            break;
+        }
+        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits)) {
+            return -1;
+        }
+        ++n_past;
+    }
+    return 0;
+}
+
+// the start of the quietest `win`-sample window in [a, b)
+static int64_t quietest_point(const float * x, int64_t a, int64_t b, int64_t win) {
+    int64_t best = (a + b) / 2;
+    double  be   = 1e300;
+    for (int64_t i = a; i + win <= b; i += win / 2) {
+        double e = 0.0;
+        for (int64_t k = 0; k < win; ++k) {
+            e += (double) x[i + k] * x[i + k];
+        }
+        if (e < be) {
+            be   = e;
+            best = i + win / 2;
+        }
+    }
+    return best;
+}
+
+// mean token log-prob of every word of a segment, matched to the aligned words by order
+static void word_logprobs(const t2_vocab & vocab, const t2_segment & seg, const std::vector<t2_timed_word> & words,
+                          std::vector<float> & out) {
+    out.assign(words.size(), NAN);
+    if (seg.logprobs.size() != seg.tokens.size() || words.empty()) {
+        return;
+    }
+    static const std::string ws = "\xE2\x96\x81";
+    std::vector<std::string> wt;
+    std::vector<float>       wl;
+    std::vector<int>         wn;
+    for (size_t i = 0; i < seg.tokens.size(); ++i) {
+        const std::string & piece = vocab.main.tokens.at(seg.tokens[i]);
+        const bool start = piece.compare(0, ws.size(), ws) == 0;
+        if (start || wt.empty()) {
+            wt.emplace_back();
+            wl.push_back(0.0f);
+            wn.push_back(0);
+        }
+        wt.back() += start ? piece.substr(ws.size()) : piece;
+        wl.back() += seg.logprobs[i];
+        wn.back() += 1;
+    }
+    // drop "words" that are only the leading marker
+    std::vector<std::string> t2;
+    std::vector<float>       l2;
+    for (size_t i = 0; i < wt.size(); ++i) {
+        if (!wt[i].empty()) {
+            t2.push_back(wt[i]);
+            l2.push_back(wl[i] / wn[i]);
+        }
+    }
+    // the aligned word text drops punctuation: match by "aligned word is contained in the token word"
+    size_t j = 0;
+    for (size_t i = 0; i < words.size(); ++i) {
+        size_t k = j;
+        while (k < t2.size() && t2[k].find(words[i].text) == std::string::npos) {
+            ++k;
+        }
+        if (k < t2.size() && k - j <= 2) {
+            out[i] = l2[k];
+            j = k + 1;
+        }
+    }
+}
+
+namespace {
+struct greedy_res {
+    t2_chunk                   ch;
+    t2_segment                 seg;
+    std::vector<t2_timed_word> words;
+    std::vector<float>         word_lp;
+    int                        detected   = 0; // loop detection bits, any stage
+    bool                       need_split = false;
+};
+} // namespace
+
+static int run_greedy(t2_context * ctx, const t2_full_params & params, const float * samples, int n_samples,
+                      const std::vector<int32_t> & prompt, const std::string & language, int max_length,
+                      int n_threads, int align_out, int64_t t_start) {
+    auto & model = ctx->model;
+    auto & hp    = model.hp;
+    auto & vocab = ctx->vocab;
+    const int sr = hp.mel.sample_rate;
+
+    // chunks: the caller's, or the default split
+    std::vector<t2_chunk> chunks;
+    if (params.chunk_bounds && params.n_chunk_bounds > 0) {
+        for (int i = 0; i < params.n_chunk_bounds; ++i) {
+            const int64_t a = std::max<int64_t>(0, (int64_t) std::llround(params.chunk_bounds[2 * i] * sr));
+            const int64_t b = std::min<int64_t>(n_samples, (int64_t) std::llround(params.chunk_bounds[2 * i + 1] * sr));
+            if (b <= a) {
+                continue;
+            }
+            bool chunked = false;
+            for (auto c : t2_split_audio(samples + a, b - a, sr, hp.max_clip_s, hp.overlap_s, hp.min_energy_window, chunked)) {
+                chunks.push_back({ a + c.start, a + c.end });
+            }
+        }
+    } else {
+        bool chunked = false;
+        chunks = t2_split_audio(samples, n_samples, sr, hp.max_clip_s, hp.overlap_s, hp.min_energy_window, chunked);
+    }
+
+    t2_align_params ap;
+    ap.subsampling_factor = hp.sub_factor;
+    ap.hop_s              = (double) hp.mel.hop_length / sr;
+    ap.window_frames      = hp.window_frames;
+    ap.penalty            = hp.penalty;
+    ap.min_duration       = hp.min_dur_frames;
+
+    t2_guard_params gp;
+    gp.compression_ratio = params.guard_compression_ratio;
+    gp.max_words_per_s   = params.guard_max_words_per_s;
+    const bool guard     = params.loop_guard;
+    std::mt19937 rng(params.seed);
+    hot_trie trie;
+    for (int i = 0; params.hotwords && i < params.n_hotwords; ++i) {
+        if (params.hotwords[i] && params.hotwords[i][0]) {
+            const auto toks = vocab.tokenize(params.hotwords[i]);
+            if (!toks.empty()) {
+                trie.add(toks, params.hotword_bias);
+            }
+        }
+    }
+
+    std::vector<std::string> errors;
+    const int n_batch = std::max(1, ctx->rt.n_seq_max);
+    std::vector<float> feats;
+    bool aborted = false;
+
+    // transcribe a list of chunks; `final_pass`: no more splitting, trim what still loops
+    auto process = [&](const std::vector<t2_chunk> & list, bool final_pass, std::vector<greedy_res> & out,
+                       bool report) -> int {
+        const int n = (int) list.size();
+        for (int g0 = 0; g0 < n && !aborted; g0 += n_batch) {
+            const int n_group = std::min(n_batch, n - g0);
+            std::vector<t2_encoder_out> enc(n_group);
+            std::vector<int>            n_frames(n_group, 0);
+            std::vector<int>            maxl(n_group, max_length);
+            for (int b = 0; b < n_group; ++b) {
+                const auto & ch = list[g0 + b];
+                const int64_t t_mel = t2_time_us();
+                n_frames[b] = t2_compute_features(hp.mel, model.mel_filters.data(), model.window.data(), samples + ch.start,
+                                                  ch.end - ch.start, params.dither, n_threads, feats);
+                ctx->t_mel_us += t2_time_us() - t_mel;
+                if (n_frames[b] == 0) {
+                    ctx->rt.n_enc[b] = 0;
+                    continue;
+                }
+                if (!t2_encode(ctx->rt, model, feats.data(), n_frames[b], align_out, b, 1, enc[b])) {
+                    return -3;
+                }
+                if (params.max_tokens_per_s > 0.0f) {
+                    const double dur = (double) (ch.end - ch.start) / sr;
+                    maxl[b] = std::min(max_length, (int) prompt.size() + 8 + (int) std::ceil(params.max_tokens_per_s * dur));
+                }
+            }
+            std::vector<bool> skip(n_group);
+            for (int b = 0; b < n_group; ++b) {
+                skip[b] = n_frames[b] == 0;
+            }
+            std::vector<std::vector<int32_t>> toks;
+            std::vector<std::vector<float>>   lps;
+            std::vector<bool>                 hit;
+            if (greedy_decode_ex(ctx, prompt, maxl, n_group, skip, 0.0f, rng, toks, lps, hit, &trie) != 0) {
+                return -4;
+            }
+            for (int b = 0; b < n_group; ++b) {
+                greedy_res r;
+                r.ch     = list[g0 + b];
+                r.seg.t0 = (double) r.ch.start / sr;
+                r.seg.t1 = (double) r.ch.end / sr;
+                if (n_frames[b] > 0) {
+                    auto text_of = [&](const std::vector<int32_t> & t) {
+                        std::vector<int32_t> seq = prompt;
+                        seq.insert(seq.end(), t.begin(), t.end());
+                        return vocab.decode(seq, true);
+                    };
+                    r.seg.tokens   = toks[b];
+                    r.seg.logprobs = lps[b];
+                    r.seg.text     = text_of(r.seg.tokens);
+                    int bad = 0;
+                    if (guard) {
+                        bad = t2_guard_check_text(gp, r.seg.tokens, r.seg.text) | (hit[b] ? T2_GUARD_LENGTH : 0);
+                        r.detected |= bad;
+                    } else if (hit[b] && params.max_tokens_per_s > 0.0f) {
+                        r.detected |= T2_GUARD_LENGTH;
+                    }
+                    // temperature fallback: this chunk alone, in its decoder slot
+                    for (int step = 1; guard && bad && step <= params.guard_temperature_steps; ++step) {
+                        std::vector<bool> only(b + 1, true);
+                        only[b] = false;
+                        std::vector<std::vector<int32_t>> t2;
+                        std::vector<std::vector<float>>   l2;
+                        std::vector<bool>                 h2;
+                        std::vector<int>                  m2(b + 1, maxl[b]);
+                        if (greedy_decode_ex(ctx, prompt, m2, b + 1, only, 0.2f * step, rng, t2, l2, h2, &trie) != 0) {
+                            return -4;
+                        }
+                        const std::string txt = text_of(t2[b]);
+                        const int bad2 = t2_guard_check_text(gp, t2[b], txt) | (h2[b] ? T2_GUARD_LENGTH : 0);
+                        if (!bad2) {
+                            r.seg.tokens   = t2[b];
+                            r.seg.logprobs = l2[b];
+                            r.seg.text     = txt;
+                            r.seg.flags   |= T2_SEG_TEMPERATURE;
+                            bad = 0;
+                        }
+                    }
+                    const double dur = r.seg.t1 - r.seg.t0;
+                    const bool can_split = guard && params.guard_split && !final_pass && dur > 4.0;
+                    if (bad && can_split) {
+                        r.need_split = true; // redone later; no alignment needed now
+                    } else {
+                        if (bad) {
+                            r.seg.tokens = t2_guard_trim_tokens(r.seg.tokens, &r.seg.logprobs);
+                            r.seg.text   = text_of(r.seg.tokens);
+                            r.seg.flags |= T2_SEG_TRIMMED;
+                        }
+                        if (align_out != T2_ALIGN_OUT_NONE && !r.seg.text.empty()) {
+                            const int64_t t_al = t2_time_us();
+                            const auto targets = t2_alignment_targets(vocab, r.seg.text, language);
+                            std::vector<std::string> unaligned;
+                            std::string              err;
+                            t2_align_chunk(ap, targets, enc[b].ctc_logits.data(), enc[b].n_enc, hp.n_ctc_vocab,
+                                           vocab.blank_id,
+                                           align_out == T2_ALIGN_OUT_BOUNDARY ? enc[b].bnd_logits.data() : nullptr,
+                                           enc[b].n_mel, r.words, unaligned, err);
+                            for (auto & w : r.words) {
+                                w.t0 = std::round((r.seg.t0 + w.t0) * 100.0) / 100.0;
+                                w.t1 = std::round((r.seg.t0 + w.t1) * 100.0) / 100.0;
+                            }
+                            for (auto & u : unaligned) {
+                                ctx->unaligned.push_back(std::move(u));
+                            }
+                            if (!err.empty()) {
+                                errors.push_back(err);
+                            }
+                            ctx->rt.t_align_us += t2_time_us() - t_al;
+                            ctx->rt.n_align++;
+                            if (guard) {
+                                const int dens = t2_guard_check_density(gp, r.words);
+                                r.detected |= dens;
+                                if (dens && can_split && !(r.seg.flags & T2_SEG_TRIMMED)) {
+                                    r.need_split = true;
+                                }
+                            }
+                            word_logprobs(vocab, r.seg, r.words, r.word_lp);
+                        }
+                    }
+                }
+                r.seg.flags |= r.detected;
+                out.push_back(std::move(r));
+            }
+            if (report && params.progress_callback) {
+                params.progress_callback(ctx, (int) (100 * (g0 + n_group) / n), params.progress_user_data);
+            }
+        }
+        return 0;
+    };
+
+    std::vector<greedy_res> res;
+    if (int rc = process(chunks, false, res, true)) {
+        return rc;
+    }
+
+    // split pass: redo what still loops as two halves cut at the quietest point near the middle
+    std::vector<t2_chunk> halves;
+    for (const auto & r : res) {
+        if (r.need_split) {
+            const int64_t len = r.ch.end - r.ch.start;
+            const int64_t c = quietest_point(samples, r.ch.start + len / 4, r.ch.end - len / 4, hp.min_energy_window);
+            halves.push_back({ r.ch.start, c });
+            halves.push_back({ c, r.ch.end });
+        }
+    }
+    if (!halves.empty()) {
+        std::vector<greedy_res> redo;
+        if (int rc = process(halves, true, redo, false)) {
+            return rc;
+        }
+        std::vector<greedy_res> merged;
+        size_t k = 0;
+        for (auto & r : res) {
+            if (!r.need_split) {
+                merged.push_back(std::move(r));
+                continue;
+            }
+            for (int h = 0; h < 2; ++h, ++k) {
+                auto & x = redo[k];
+                x.detected  |= r.detected;
+                x.seg.flags |= r.detected | T2_SEG_SPLIT;
+                merged.push_back(std::move(x));
+            }
+        }
+        res.swap(merged);
+    }
+
+    // results
+    for (auto & r : res) {
+        const int iseg = (int) ctx->segments.size();
+        for (size_t i = 0; i < r.words.size(); ++i) {
+            ctx->words.push_back(std::move(r.words[i]));
+            ctx->word_logprob.push_back(i < r.word_lp.size() ? r.word_lp[i] : NAN);
+            ctx->word_segment.push_back(iseg);
+        }
+        ctx->segments.push_back(std::move(r.seg));
+        if (params.segment_callback && !aborted) {
+            if (!params.segment_callback(ctx, iseg, params.segment_user_data)) {
+                aborted = true;
+            }
+        }
+    }
+    std::vector<std::string> texts;
+    for (const auto & s : ctx->segments) {
+        texts.push_back(s.text);
+    }
+    ctx->text = join_texts(texts, no_space_language(language, texts));
+    if (!errors.empty()) {
+        for (const auto & e : errors) {
+            ctx->align_error += (ctx->align_error.empty() ? "" : " ") + e;
+        }
+        ctx->has_align_error = true;
+    }
+    ctx->audio_s += (double) n_samples / sr;
+    ctx->t_full_us += t2_time_us() - t_start;
+    ctx->n_full++;
+    return 0;
+}
+
 static int run(t2_context * ctx, const t2_full_params & params, const float * samples, int n_samples,
                const char * align_text) {
     const int64_t t_start = t2_time_us();
@@ -475,6 +969,12 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
     const int align_out = ts_mode == T2_TIMESTAMPS_BOUNDARY ? T2_ALIGN_OUT_BOUNDARY
                         : ts_mode == T2_TIMESTAMPS_CTC      ? T2_ALIGN_OUT_CTC
                                                             : T2_ALIGN_OUT_NONE;
+
+    // (Tact fork) greedy transcription goes through the path with log-probs, the token cap,
+    // caller-chosen chunks and the loop guard
+    if (!forced && params.beam_size <= 1) {
+        return run_greedy(ctx, params, samples, n_samples, prompt, language, max_length, n_threads, align_out, t_start);
+    }
 
     bool chunked = false;
     const auto chunks = t2_split_audio(samples, n_samples, hp.mel.sample_rate, hp.max_clip_s, hp.overlap_s,
@@ -680,6 +1180,39 @@ int t2_full_n_tokens(struct t2_context * ctx, int i) {
 
 int t2_full_get_token_id(struct t2_context * ctx, int i, int j) {
     return ctx->segments.at(i).tokens.at(j);
+}
+
+float t2_full_get_token_logprob(struct t2_context * ctx, int i, int j) {
+    const auto & s = ctx->segments.at(i);
+    return j >= 0 && j < (int) s.logprobs.size() ? s.logprobs[j] : NAN;
+}
+
+float t2_full_get_segment_avg_logprob(struct t2_context * ctx, int i) {
+    const auto & s = ctx->segments.at(i);
+    if (s.logprobs.empty()) {
+        return NAN;
+    }
+    double sum = 0.0;
+    for (float l : s.logprobs) {
+        sum += l;
+    }
+    return (float) (sum / s.logprobs.size());
+}
+
+int t2_full_get_segment_flags(struct t2_context * ctx, int i) {
+    return ctx->segments.at(i).flags;
+}
+
+bool t2_full_get_segment_needs_review(struct t2_context * ctx, int i) {
+    return (ctx->segments.at(i).flags & 0xff) != 0;
+}
+
+float t2_full_get_word_avg_logprob(struct t2_context * ctx, int i) {
+    return i >= 0 && i < (int) ctx->word_logprob.size() ? ctx->word_logprob[i] : NAN;
+}
+
+int t2_full_get_word_segment(struct t2_context * ctx, int i) {
+    return i >= 0 && i < (int) ctx->word_segment.size() ? ctx->word_segment[i] : -1;
 }
 
 int t2_full_n_words(struct t2_context * ctx) {
