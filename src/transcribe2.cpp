@@ -29,11 +29,16 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 
+#ifdef __APPLE__
+#include <Accelerate/Accelerate.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -528,6 +533,7 @@ static int greedy_decode_ex(t2_context * ctx, const std::vector<int32_t> & promp
     int n_past = (int) prompt.size();
     int n_active_seq = n_seq;
     std::vector<double> w;
+    std::vector<float>  ebuf;
     std::vector<std::vector<int>> active(n_seq); // hotword trie nodes reached by each sequence
     const bool hot = trie && !trie->empty();
     while (true) {
@@ -536,14 +542,30 @@ static int greedy_decode_ex(t2_context * ctx, const std::vector<int32_t> & promp
             if (done[s]) {
                 continue;
             }
-            const float * l  = logits.data() + (size_t) s * n_vocab;
-            const int32_t am = (int32_t) (std::max_element(l, l + n_vocab) - l);
-            const float   mx = l[am];
-            double sum = 0.0;
-            for (int v = 0; v < n_vocab; ++v) {
-                sum += std::exp((double) (l[v] - mx));
+            const float * l = logits.data() + (size_t) s * n_vocab;
+            int32_t am;
+            float   mx, sum;
+#ifdef __APPLE__
+            {   // vectorized (Accelerate): argmax, then sum(exp(l - max))
+                vDSP_Length idx = 0;
+                vDSP_maxvi(l, 1, &mx, &idx, (vDSP_Length) n_vocab);
+                am = (int32_t) idx;
+                ebuf.resize(n_vocab);
+                const float nm = -mx;
+                vDSP_vsadd(l, 1, &nm, ebuf.data(), 1, (vDSP_Length) n_vocab);
+                const int nv = n_vocab;
+                vvexpf(ebuf.data(), ebuf.data(), &nv);
+                vDSP_sve(ebuf.data(), 1, &sum, (vDSP_Length) n_vocab);
             }
-            const float lse = mx + (float) std::log(sum);
+#else
+            am  = (int32_t) (std::max_element(l, l + n_vocab) - l);
+            mx  = l[am];
+            sum = 0.0f;
+            for (int v = 0; v < n_vocab; ++v) {
+                sum += expf(l[v] - mx);
+            }
+#endif
+            const float lse = mx + std::log(sum);
             int32_t next = am;
             // hotword rewards: tokens that start a hotword or continue one in progress
             std::vector<std::pair<int32_t, float>> bonus;
@@ -731,8 +753,10 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
     const bool guard     = params.loop_guard;
     std::mt19937 rng(params.seed);
     hot_trie trie;
+    std::vector<std::string> hot_list;
     for (int i = 0; params.hotwords && i < params.n_hotwords; ++i) {
         if (params.hotwords[i] && params.hotwords[i][0]) {
+            hot_list.push_back(params.hotwords[i]);
             const auto toks = vocab.tokenize(params.hotwords[i]);
             if (!toks.empty()) {
                 trie.add(toks, params.hotword_bias);
@@ -779,8 +803,43 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
             std::vector<std::vector<int32_t>> toks;
             std::vector<std::vector<float>>   lps;
             std::vector<bool>                 hit;
-            if (greedy_decode_ex(ctx, prompt, maxl, n_group, skip, 0.0f, rng, toks, lps, hit, &trie) != 0) {
+            if (greedy_decode_ex(ctx, prompt, maxl, n_group, skip, 0.0f, rng, toks, lps, hit) != 0) {
                 return -4;
+            }
+            auto text_of = [&](const std::vector<int32_t> & t) {
+                std::vector<int32_t> seq = prompt;
+                seq.insert(seq.end(), t.begin(), t.end());
+                return vocab.decode(seq, true);
+            };
+            // hotwords: the chunks whose plain transcript has a near miss of a hotword are decoded again, all in
+            // one batch, with the hotword reward; only those near misses are replaced later
+            std::vector<std::vector<int32_t>> hot_toks;
+            std::vector<bool>                 hot_skip(n_group, true);
+            if (!hot_list.empty()) {
+                bool any = false;
+                for (int b = 0; b < n_group; ++b) {
+                    if (skip[b]) {
+                        continue;
+                    }
+                    std::istringstream is(text_of(toks[b]));
+                    std::string w;
+                    bool near = false;
+                    while (!near && is >> w) {
+                        for (const auto & h : hot_list) {
+                            bool ex = false;
+                            near = near || t2_hot_near_miss(w, h, ex);
+                        }
+                    }
+                    hot_skip[b] = !near;
+                    any = any || near;
+                }
+                if (any) {
+                    std::vector<std::vector<float>> l2;
+                    std::vector<bool>               h2;
+                    if (greedy_decode_ex(ctx, prompt, maxl, n_group, hot_skip, 0.0f, rng, hot_toks, l2, h2, &trie) != 0) {
+                        return -4;
+                    }
+                }
             }
             for (int b = 0; b < n_group; ++b) {
                 greedy_res r;
@@ -788,11 +847,6 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                 r.seg.t0 = (double) r.ch.start / sr;
                 r.seg.t1 = (double) r.ch.end / sr;
                 if (n_frames[b] > 0) {
-                    auto text_of = [&](const std::vector<int32_t> & t) {
-                        std::vector<int32_t> seq = prompt;
-                        seq.insert(seq.end(), t.begin(), t.end());
-                        return vocab.decode(seq, true);
-                    };
                     r.seg.tokens   = toks[b];
                     r.seg.logprobs = lps[b];
                     r.seg.text     = text_of(r.seg.tokens);
@@ -811,7 +865,7 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                         std::vector<std::vector<float>>   l2;
                         std::vector<bool>                 h2;
                         std::vector<int>                  m2(b + 1, maxl[b]);
-                        if (greedy_decode_ex(ctx, prompt, m2, b + 1, only, 0.2f * step, rng, t2, l2, h2, &trie) != 0) {
+                        if (greedy_decode_ex(ctx, prompt, m2, b + 1, only, 0.2f * step, rng, t2, l2, h2) != 0) {
                             return -4;
                         }
                         const std::string txt = text_of(t2[b]);
@@ -822,6 +876,14 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                             r.seg.text     = txt;
                             r.seg.flags   |= T2_SEG_TEMPERATURE;
                             bad = 0;
+                        }
+                    }
+                    if (!bad && !hot_skip[b]) {
+                        int n_changed = 0;
+                        const std::string merged = t2_hot_merge(r.seg.text, text_of(hot_toks[b]), hot_list, n_changed);
+                        if (n_changed > 0) {
+                            r.seg.text   = merged;
+                            r.seg.flags |= T2_SEG_HOTWORD;
                         }
                     }
                     const double dur = r.seg.t1 - r.seg.t0;

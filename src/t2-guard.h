@@ -42,3 +42,12 @@ float t2_compression_ratio(const std::string & text);
 
 // keep one copy of every block of tokens repeated back to back (>= 4 copies, or >= 3 copies spanning >= 12 tokens)
 std::vector<int32_t> t2_guard_trim_tokens(const std::vector<int32_t> & tokens, std::vector<float> * logprobs);
+
+// (Tact fork) hotwords: is `word` a near miss of `hot` (similar spelling, compared on Hangul jamo / lowercase
+// characters; a word may carry a trailing particle), and is it already an exact match
+bool t2_hot_near_miss(const std::string & word, const std::string & hot, bool & exact);
+
+// merge a hotword-biased transcript into the plain one: only replacements whose new words contain a hotword
+// and whose old words are near misses of it are taken; everything else stays as the plain decode had it
+std::string t2_hot_merge(const std::string & plain, const std::string & biased, const std::vector<std::string> & hot,
+                         int & n_changed);

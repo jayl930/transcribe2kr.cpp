@@ -57,6 +57,9 @@ find_package(Threads REQUIRED)
 target_link_libraries(transcribe2 PRIVATE Threads::Threads)
 find_package(ZLIB REQUIRED) # (Tact fork) compression-ratio loop check
 target_link_libraries(transcribe2 PRIVATE ZLIB::ZLIB)
+if (APPLE)
+    target_link_libraries(transcribe2 PRIVATE "-framework Accelerate") # (Tact fork) token log-probs
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(transcribe2 PROPERTIES POSITION_INDEPENDENT_CODE ON)

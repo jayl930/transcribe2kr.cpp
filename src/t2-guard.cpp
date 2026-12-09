@@ -8,6 +8,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <sstream>
 
@@ -128,4 +129,150 @@ std::vector<int32_t> t2_guard_trim_tokens(const std::vector<int32_t> & t, std::v
         lp->swap(out_lp);
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// hotwords
+// ---------------------------------------------------------------------------
+
+static std::vector<uint32_t> codepoints(const std::string & s) {
+    std::vector<uint32_t> out;
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = (unsigned char) s[i];
+        uint32_t cp; int n;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c >> 5) == 6) { cp = c & 0x1f; n = 2; }
+        else if ((c >> 4) == 14) { cp = c & 0x0f; n = 3; }
+        else { cp = c & 0x07; n = 4; }
+        for (int k = 1; k < n && i + k < s.size(); ++k) {
+            cp = (cp << 6) | ((unsigned char) s[i + k] & 0x3f);
+        }
+        out.push_back(cp);
+        i += n;
+    }
+    return out;
+}
+
+// Hangul syllables -> jamo; ASCII lowercased; punctuation dropped
+static std::vector<uint32_t> jamo(const std::string & s) {
+    std::vector<uint32_t> out;
+    for (uint32_t cp : codepoints(s)) {
+        if (cp >= 0xAC00 && cp <= 0xD7A3) {
+            const uint32_t idx = cp - 0xAC00;
+            out.push_back(0x1100 + idx / 588);
+            out.push_back(0x1161 + (idx % 588) / 28);
+            if (idx % 28) {
+                out.push_back(0x11A7 + idx % 28);
+            }
+        } else if (cp < 0x80) {
+            if (isalnum((int) cp)) {
+                out.push_back((uint32_t) tolower((int) cp));
+            }
+        } else {
+            out.push_back(cp);
+        }
+    }
+    return out;
+}
+
+static int edit_distance(const std::vector<uint32_t> & a, size_t na, const std::vector<uint32_t> & b) {
+    std::vector<int> prev(b.size() + 1), cur(b.size() + 1);
+    for (size_t j = 0; j <= b.size(); ++j) {
+        prev[j] = (int) j;
+    }
+    for (size_t i = 1; i <= na; ++i) {
+        cur[0] = (int) i;
+        for (size_t j = 1; j <= b.size(); ++j) {
+            cur[j] = std::min({ prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1) });
+        }
+        prev.swap(cur);
+    }
+    return prev[b.size()];
+}
+
+bool t2_hot_near_miss(const std::string & word, const std::string & hot, bool & exact) {
+    const auto w = jamo(word), h = jamo(hot);
+    exact = false;
+    if (h.size() < 3 || w.empty()) {
+        return false;
+    }
+    if (w.size() >= h.size() && std::equal(h.begin(), h.end(), w.begin())) {
+        exact = true; // the word starts with the hotword
+        return false;
+    }
+    // compare the hotword with prefixes of the word (a particle may follow)
+    int best = 1 << 30;
+    const size_t lo = h.size() > 3 ? h.size() - 3 : 1;
+    for (size_t n = lo; n <= std::min(w.size(), h.size() + 3); ++n) {
+        best = std::min(best, edit_distance(w, n, h));
+    }
+    const int tol = std::max(1, (int) (0.34 * h.size()));
+    return best > 0 && best <= tol;
+}
+
+std::string t2_hot_merge(const std::string & plain, const std::string & biased, const std::vector<std::string> & hot,
+                         int & n_changed) {
+    n_changed = 0;
+    const auto a = split_words(plain), b = split_words(biased);
+    const size_t n = a.size(), m = b.size();
+    // LCS table on words
+    std::vector<std::vector<int>> L(n + 1, std::vector<int>(m + 1, 0));
+    for (size_t i = n; i-- > 0;) {
+        for (size_t j = m; j-- > 0;) {
+            L[i][j] = a[i] == b[j] ? L[i + 1][j + 1] + 1 : std::max(L[i + 1][j], L[i][j + 1]);
+        }
+    }
+    std::vector<std::string> out;
+    size_t i = 0, j = 0;
+    while (i < n || j < m) {
+        if (i < n && j < m && a[i] == b[j]) {
+            out.push_back(a[i]); ++i; ++j;
+            continue;
+        }
+        // a differing region: advance to the next common word
+        size_t i2 = i, j2 = j;
+        while (i2 < n || j2 < m) {
+            if (i2 < n && j2 < m && a[i2] == b[j2] && L[i2][j2] == L[i][j]) {
+                break;
+            }
+            if (j2 < m && (i2 >= n || L[i2][j2 + 1] >= L[i2 + 1][j2])) {
+                ++j2;
+            } else {
+                ++i2;
+            }
+        }
+        bool take = i2 > i && j2 > j && i2 - i <= 3 && j2 - j <= 3;
+        if (take) {
+            bool has_hot = false;
+            for (size_t k = j; k < j2 && !has_hot; ++k) {
+                for (const auto & h : hot) {
+                    bool ex = false;
+                    t2_hot_near_miss(b[k], h, ex);
+                    has_hot = has_hot || ex;
+                }
+            }
+            bool all_near = true;
+            for (size_t k = i; k < i2 && all_near; ++k) {
+                bool near = false;
+                for (const auto & h : hot) {
+                    bool ex = false;
+                    near = near || t2_hot_near_miss(a[k], h, ex);
+                }
+                all_near = near;
+            }
+            take = has_hot && all_near;
+        }
+        if (take) {
+            out.insert(out.end(), b.begin() + j, b.begin() + j2);
+            ++n_changed;
+        } else {
+            out.insert(out.end(), a.begin() + i, a.begin() + i2);
+        }
+        i = i2; j = j2;
+    }
+    std::string s;
+    for (const auto & w : out) {
+        s += (s.empty() ? "" : " ") + w;
+    }
+    return s;
 }

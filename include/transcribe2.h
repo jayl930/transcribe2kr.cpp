@@ -104,7 +104,9 @@ struct t2_full_params {
     unsigned int   seed;                    // temperature sampling seed (0)
     const double * chunk_bounds;            // optional caller-chosen chunks: n_chunk_bounds pairs (t0, t1) in
     int            n_chunk_bounds;          // seconds; audio outside them is skipped, longer ones are split
-    const char * const * hotwords;          // optional words/names to favour while decoding (greedy only)
+    const char * const * hotwords;          // optional words/names: where the plain transcript has a near miss
+                                            // (similar spelling), the chunk is decoded again favouring them and
+                                            // only those near misses are replaced (greedy only)
     int            n_hotwords;
     float          hotword_bias;            // log-prob reward for a whole hotword, spread over its tokens (8.0)
 };
@@ -120,6 +122,7 @@ enum t2_segment_flag {
     T2_SEG_TEMPERATURE = 1 << 8,  // repaired by temperature fallback
     T2_SEG_SPLIT       = 1 << 9,  // this segment is half of a chunk that was split and redone
     T2_SEG_TRIMMED     = 1 << 10, // repeats were cut down to one copy (the speech under them may be lost)
+    T2_SEG_HOTWORD     = 1 << 11, // a near miss of a hotword was replaced by it
 };
 
 T2_API struct t2_context_params t2_context_default_params(void);
