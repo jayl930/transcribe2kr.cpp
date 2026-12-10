@@ -1,4 +1,8 @@
-transcribe2.cpp
+transcribe2kr.cpp
+Copyright 2026 The transcribe2kr.cpp Authors
+
+This is a modified version of transcribe2.cpp
+(https://github.com/hydai/transcribe2.cpp):
 Copyright 2026 The transcribe2.cpp Authors
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
