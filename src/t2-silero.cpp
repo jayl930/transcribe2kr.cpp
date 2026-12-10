@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 The transcribe2.cpp Authors
+// Copyright 2026 The transcribe2kr.cpp Authors
 #include "t2-silero.h"
 
 #include "transcribe2.h"

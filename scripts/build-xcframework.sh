@@ -1,5 +1,5 @@
 #!/bin/sh
-# (Tact fork) Build transcribe2.xcframework for macOS (Apple Silicon): libtranscribe2 + ggml
+# (transcribe2kr) Build transcribe2.xcframework for macOS (Apple Silicon): libtranscribe2 + ggml
 # (CPU, BLAS/Accelerate, Metal with the shaders embedded) merged into one static library, with
 # the C header and a Swift module map (`import transcribe2`).
 #

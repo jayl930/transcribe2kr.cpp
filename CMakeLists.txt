@@ -56,10 +56,10 @@ target_include_directories(transcribe2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(transcribe2 PUBLIC ggml)
 find_package(Threads REQUIRED)
 target_link_libraries(transcribe2 PRIVATE Threads::Threads)
-find_package(ZLIB REQUIRED) # (Tact fork) compression-ratio loop check
+find_package(ZLIB REQUIRED) # (transcribe2kr) compression-ratio loop check
 target_link_libraries(transcribe2 PRIVATE ZLIB::ZLIB)
 if (APPLE)
-    target_link_libraries(transcribe2 PRIVATE "-framework Accelerate") # (Tact fork) token log-probs, Silero VAD
+    target_link_libraries(transcribe2 PRIVATE "-framework Accelerate") # (transcribe2kr) token log-probs, Silero VAD
 endif()
 
 if (BUILD_SHARED_LIBS)

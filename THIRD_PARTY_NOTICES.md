@@ -24,7 +24,7 @@ and modified for this project. Each file names its sources in its header.
 | `src/transcribe2.cpp` (beam search) | transformers — `generation/utils.py` (`GenerationMixin._beam_search`) | Apache-2.0 |
 | `src/transcribe2.cpp` (decoder prompt, joining of chunk transcripts) | transformers — `processing_cohere_asr_v2.py` | Apache-2.0 |
 | `src/t2-stream.cpp` (LocalAgreement policy, de-duplication of re-transcribed words) | whisper_streaming — `whisper_online.py` (`HypothesisBuffer`, `OnlineASRProcessor`) | MIT |
-| `src/t2-silero.cpp`, `scripts/convert-silero-vad.py` (Tact fork: Silero VAD v6 network and `get_speech_timestamps` rules, re-implemented in C++) | silero-vad — `src/silero_vad/utils_vad.py`, the 16 kHz model | MIT |
+| `src/t2-silero.cpp`, `scripts/convert-silero-vad.py` (transcribe2kr: Silero VAD v6 network and `get_speech_timestamps` rules, re-implemented in C++) | silero-vad — `src/silero_vad/utils_vad.py`, the 16 kHz model | MIT |
 | `tools/convert/convert.cpp`, `scripts/convert-hf-to-gguf.py` (mel filterbank) | transformers — `audio_utils.py` (`mel_filter_bank`, `hertz_to_mel`, `mel_to_hertz`), itself adapted from librosa (`librosa/core/convert.py`, `librosa/filters.py`) | Apache-2.0; ISC |
 
 Upstream copyright notices:

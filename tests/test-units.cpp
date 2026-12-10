@@ -150,7 +150,7 @@ static void test_vad() {
     CHECK(vad.n_frames() == 150 && !vad.is_speech(75));
 }
 
-// (Tact fork) Silero region and chunk rules, on synthetic probabilities
+// (transcribe2kr) Silero region and chunk rules, on synthetic probabilities
 static void test_silero_rules() {
     const int sr = 16000, W = T2_SILERO_WINDOW;
     // 10 s: speech in windows [50, 150) (1.6-4.8 s), a 0.5 s dip, speech [166, 250), then silence

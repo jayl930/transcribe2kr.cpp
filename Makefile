@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The transcribe2.cpp Authors
 #
-# transcribe2.cpp — one-command targets on top of CMake and the tools.
+# transcribe2kr.cpp (fork of transcribe2.cpp) — one-command targets on top of CMake and the tools.
 # Run `make help` for the list.
 
 # ---------------------------------------------------------------------------
@@ -62,7 +62,7 @@ CLI_GPU  := $(if $(filter cpu,$(GPU)),-ng,)
 all: build
 
 help:
-	@echo "transcribe2.cpp"
+	@echo "transcribe2kr.cpp"
 	@echo ""
 	@echo "  make                       build everything (GPU=$(GPU))"
 	@echo "  make models                download + convert + quantize a model (MODEL=$(MODEL) QUANT=$(QUANT))"

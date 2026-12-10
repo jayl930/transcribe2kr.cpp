@@ -2,6 +2,9 @@
 // Copyright 2026 The transcribe2.cpp Authors
 // transcribe2.cpp — C/C++ inference for Cohere Transcribe 2 (cohere_asr_v2)
 //
+// transcribe2kr.cpp: a Korean-focused fork (https://github.com/jayl930/transcribe2kr.cpp).
+// Its additions to this header are marked "(transcribe2kr)".
+//
 // Typical use:
 //
 //     struct t2_context * ctx = t2_init_from_file("cohere-transcribe-2.0-nano-f16.gguf",
@@ -93,7 +96,7 @@ struct t2_full_params {
     t2_segment_callback  segment_callback;
     void *               segment_user_data;
 
-    // ---- Tact fork additions (greedy decoding only) ----
+    // ---- transcribe2kr additions (greedy decoding only) ----
     bool           loop_guard;              // detect repetition loops per chunk and repair them (false)
     float          guard_compression_ratio; // zlib ratio of a chunk's text above this = loop (2.4; <= 0: off)
     float          guard_max_words_per_s;   // words/s inside any 3 s window above this = loop (5.0; <= 0: off)
@@ -111,7 +114,7 @@ struct t2_full_params {
     float          hotword_bias;            // log-prob reward for a whole hotword, spread over its tokens (8.0)
 };
 
-// segment flags (Tact fork): what the loop guard detected and what it did
+// segment flags (transcribe2kr): what the loop guard detected and what it did
 enum t2_segment_flag {
     T2_SEG_WORD_RUN    = 1 << 0,  // the same word >= 5 times in a row
     T2_SEG_BLOCK       = 1 << 1,  // an 8-word block seen >= 3 times
@@ -151,7 +154,7 @@ T2_API double       t2_full_get_segment_t0(struct t2_context * ctx, int i_segmen
 T2_API double       t2_full_get_segment_t1(struct t2_context * ctx, int i_segment);
 T2_API int          t2_full_n_tokens(struct t2_context * ctx, int i_segment);      // generated tokens (no prompt)
 T2_API int          t2_full_get_token_id(struct t2_context * ctx, int i_segment, int i_token);
-// (Tact fork) log-probability of each generated token (greedy decoding; NAN otherwise), their mean per
+// (transcribe2kr) log-probability of each generated token (greedy decoding; NAN otherwise), their mean per
 // segment, the guard flags of a segment, and whether a person should check it (any loop was detected)
 T2_API float        t2_full_get_token_logprob(struct t2_context * ctx, int i_segment, int i_token);
 T2_API float        t2_full_get_segment_avg_logprob(struct t2_context * ctx, int i_segment);
@@ -163,7 +166,7 @@ T2_API int          t2_full_n_words(struct t2_context * ctx);
 T2_API const char * t2_full_get_word_text(struct t2_context * ctx, int i_word);
 T2_API double       t2_full_get_word_t0(struct t2_context * ctx, int i_word); // seconds
 T2_API double       t2_full_get_word_t1(struct t2_context * ctx, int i_word);
-// (Tact fork) mean token log-probability of a word (NAN if its tokens could not be matched) and its segment
+// (transcribe2kr) mean token log-probability of a word (NAN if its tokens could not be matched) and its segment
 T2_API float        t2_full_get_word_avg_logprob(struct t2_context * ctx, int i_word);
 T2_API int          t2_full_get_word_segment(struct t2_context * ctx, int i_word);
 // words that could not be aligned (e.g. text past the end of the audio in t2_align)
@@ -171,7 +174,7 @@ T2_API int          t2_full_n_unaligned_words(struct t2_context * ctx);
 T2_API const char * t2_full_get_unaligned_word_text(struct t2_context * ctx, int i);
 T2_API const char * t2_full_get_alignment_error(struct t2_context * ctx); // NULL if none
 
-// ---- (Tact fork) Silero VAD v6 ----
+// ---- (transcribe2kr) Silero VAD v6 ----
 //
 // Speech regions from Silero VAD (16 kHz model, CPU), and transcription chunks built from them
 // to pass as t2_full_params.chunk_bounds so silence is never decoded. Weights:

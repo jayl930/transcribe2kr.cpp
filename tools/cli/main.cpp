@@ -36,7 +36,7 @@ struct cli_params {
     bool                     print_words = false;
     bool                     no_prints   = false;
     bool                     print_timings = true;
-    // (Tact fork)
+    // (transcribe2kr)
     bool                     guard       = false;
     bool                     guard_split = true;
     int                      temp_steps  = 3;
@@ -80,7 +80,7 @@ static void usage(const char * argv0) {
             "  -ovtt                    write FILE.vtt (needs word timestamps)\n"
             "  -of, --output-file PFX   output path prefix (default: the input path)\n"
             "  -pw, --print-words       print the timed words\n"
-            "Tact fork:\n"
+            "transcribe2kr:\n"
             "  --guard                  detect repetition loops per chunk and repair them\n"
             "  --no-guard-split         do not split looping chunks (temperature fallback, then trim)\n"
             "  --guard-temps N          temperature fallback retries, 0.2 apart (3)\n"

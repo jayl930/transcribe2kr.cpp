@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 The transcribe2.cpp Authors
+// Copyright 2026 The transcribe2kr.cpp Authors
 //
-// (Tact fork) Silero VAD v6 (16 kHz) on the CPU, and the speech regions / transcription chunks
+// (transcribe2kr) Silero VAD v6 (16 kHz) on the CPU, and the speech regions / transcription chunks
 // built from its per-window speech probabilities. The model and the region rules follow
 // silero-vad (MIT License, Copyright (c) 2020-present Silero Team); this is an independent
 // C++ implementation. Weights: scripts/convert-silero-vad.py.

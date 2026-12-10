@@ -473,7 +473,7 @@ static bool no_space_language(const std::string & language, const std::vector<st
 }
 
 // ---------------------------------------------------------------------------
-// (Tact fork) greedy path with per-token log-probs, temperature sampling, a per-chunk token cap,
+// (transcribe2kr) greedy path with per-token log-probs, temperature sampling, a per-chunk token cap,
 // caller-chosen chunks and the repetition-loop guard
 // ---------------------------------------------------------------------------
 
@@ -1032,7 +1032,7 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
                         : ts_mode == T2_TIMESTAMPS_CTC      ? T2_ALIGN_OUT_CTC
                                                             : T2_ALIGN_OUT_NONE;
 
-    // (Tact fork) greedy transcription goes through the path with log-probs, the token cap,
+    // (transcribe2kr) greedy transcription goes through the path with log-probs, the token cap,
     // caller-chosen chunks and the loop guard
     if (!forced && params.beam_size <= 1) {
         return run_greedy(ctx, params, samples, n_samples, prompt, language, max_length, n_threads, align_out, t_start);

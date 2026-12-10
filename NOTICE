@@ -5,6 +5,10 @@ This is a modified version of transcribe2.cpp
 (https://github.com/hydai/transcribe2.cpp):
 Copyright 2026 The transcribe2.cpp Authors
 
+The modifications (loop guard, token log-probabilities, token cap, caller
+chunks, hotwords, Silero VAD, Apple xcframework build) are marked
+"(transcribe2kr)" in the source and listed in the git history.
+
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This product includes software derived from the following projects. The
@@ -39,6 +43,9 @@ in THIRD_PARTY_NOTICES.md.
 
   * whisper_streaming (MIT License)
     Copyright (c) 2023 ÚFAL
+
+  * silero-vad (MIT License), model and speech-region rules
+    Copyright (c) 2020-present Silero Team
 
 Binary distributions also contain the following libraries, built from the git
 submodules of this repository:

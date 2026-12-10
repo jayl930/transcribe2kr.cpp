@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 The transcribe2.cpp Authors
+// Copyright 2026 The transcribe2kr.cpp Authors
 //
-// (Tact fork) repetition-loop detection and repair helpers
+// (transcribe2kr) repetition-loop detection and repair helpers
 
 #include "t2-guard.h"
 
