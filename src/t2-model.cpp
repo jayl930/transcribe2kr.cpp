@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <stdexcept> // (transcribe2kr) GCC needs it explicitly
 
 #define T2_ARCH "cohere_asr_v2"
 #define T2_FORMAT_VERSION 2
