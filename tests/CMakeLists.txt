@@ -3,6 +3,7 @@
 add_executable(test-units test-units.cpp)
 target_link_libraries(test-units PRIVATE transcribe2)
 target_include_directories(test-units PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test-units PRIVATE T2_SOURCE_DIR="${CMAKE_SOURCE_DIR}") # (transcribe2kr) assets/
 add_test(NAME units COMMAND test-units)
 
 # End-to-end regression test against the reference outputs that ship with a checkpoint:

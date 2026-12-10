@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build (Metal + Accelerate)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DT2_MINIAUDIO=OFF
+          cmake --build build -j 3
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: xcframework
+        run: scripts/build-xcframework.sh
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build (CPU)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DT2_MINIAUDIO=OFF
+          cmake --build build -j 4
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure

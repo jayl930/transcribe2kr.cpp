@@ -39,6 +39,11 @@ struct t2_context {
     std::string                align_error;
     bool                       has_align_error = false;
 
+    // (transcribe2kr) abort polling for the current run
+    bool (*abort_cb)(void *) = nullptr;
+    void * abort_ud          = nullptr;
+    bool   should_abort() const { return abort_cb && abort_cb(abort_ud); }
+
     // timings
     int64_t t_load_us = 0;
     int64_t t_mel_us  = 0;

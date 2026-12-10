@@ -82,6 +82,8 @@ struct t2_full_params t2_full_default_params(void) {
     p.hotwords                = nullptr;
     p.n_hotwords              = 0;
     p.hotword_bias            = 8.0f;
+    p.abort_callback          = nullptr;
+    p.abort_user_data         = nullptr;
     return p;
 }
 
@@ -537,6 +539,9 @@ static int greedy_decode_ex(t2_context * ctx, const std::vector<int32_t> & promp
     std::vector<std::vector<int>> active(n_seq); // hotword trie nodes reached by each sequence
     const bool hot = trie && !trie->empty();
     while (true) {
+        if (ctx->should_abort()) {
+            return T2_ERR_ABORTED;
+        }
         input.assign(n_active_seq, ctx->vocab.eos_id);
         for (int s = 0; s < n_active_seq; ++s) {
             if (done[s]) {
@@ -788,6 +793,9 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                     ctx->rt.n_enc[b] = 0;
                     continue;
                 }
+                if (ctx->should_abort()) {
+                    return T2_ERR_ABORTED;
+                }
                 if (!t2_encode(ctx->rt, model, feats.data(), n_frames[b], align_out, b, 1, enc[b])) {
                     return -3;
                 }
@@ -803,8 +811,8 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
             std::vector<std::vector<int32_t>> toks;
             std::vector<std::vector<float>>   lps;
             std::vector<bool>                 hit;
-            if (greedy_decode_ex(ctx, prompt, maxl, n_group, skip, 0.0f, rng, toks, lps, hit) != 0) {
-                return -4;
+            if (int rc = greedy_decode_ex(ctx, prompt, maxl, n_group, skip, 0.0f, rng, toks, lps, hit)) {
+                return rc == T2_ERR_ABORTED ? rc : -4;
             }
             auto text_of = [&](const std::vector<int32_t> & t) {
                 std::vector<int32_t> seq = prompt;
@@ -836,8 +844,8 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                 if (any) {
                     std::vector<std::vector<float>> l2;
                     std::vector<bool>               h2;
-                    if (greedy_decode_ex(ctx, prompt, maxl, n_group, hot_skip, 0.0f, rng, hot_toks, l2, h2, &trie) != 0) {
-                        return -4;
+                    if (int rc = greedy_decode_ex(ctx, prompt, maxl, n_group, hot_skip, 0.0f, rng, hot_toks, l2, h2, &trie)) {
+                        return rc == T2_ERR_ABORTED ? rc : -4;
                     }
                 }
             }
@@ -865,8 +873,8 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                         std::vector<std::vector<float>>   l2;
                         std::vector<bool>                 h2;
                         std::vector<int>                  m2(b + 1, maxl[b]);
-                        if (greedy_decode_ex(ctx, prompt, m2, b + 1, only, 0.2f * step, rng, t2, l2, h2) != 0) {
-                            return -4;
+                        if (int rc = greedy_decode_ex(ctx, prompt, m2, b + 1, only, 0.2f * step, rng, t2, l2, h2)) {
+                            return rc == T2_ERR_ABORTED ? rc : -4;
                         }
                         const std::string txt = text_of(t2[b]);
                         const int bad2 = t2_guard_check_text(gp, t2[b], txt) | (h2[b] ? T2_GUARD_LENGTH : 0);
@@ -1072,6 +1080,9 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
 
     for (int g0 = 0; g0 < n_chunks && !aborted; g0 += n_batch) {
         const int n_group = std::min(n_batch, n_chunks - g0);
+        if (ctx->should_abort()) {
+            return T2_ERR_ABORTED;
+        }
         std::vector<t2_encoder_out> enc(n_group);
         std::vector<int>            n_frames(n_group, 0);
 
@@ -1200,8 +1211,25 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
     return 0;
 }
 
+// (transcribe2kr) run with the caller's abort callback; an aborted run keeps no results
+static int run_abortable(t2_context * ctx, const t2_full_params & params, const float * samples, int n_samples,
+                         const char * align_text) {
+    if (!ctx) {
+        return -1;
+    }
+    ctx->abort_cb = params.abort_callback;
+    ctx->abort_ud = params.abort_user_data;
+    const int rc  = run(ctx, params, samples, n_samples, align_text);
+    ctx->abort_cb = nullptr;
+    ctx->abort_ud = nullptr;
+    if (rc == T2_ERR_ABORTED) {
+        reset_results(ctx);
+    }
+    return rc;
+}
+
 int t2_full(struct t2_context * ctx, struct t2_full_params params, const float * samples, int n_samples) {
-    return run(ctx, params, samples, n_samples, nullptr);
+    return run_abortable(ctx, params, samples, n_samples, nullptr);
 }
 
 int t2_align(struct t2_context * ctx, struct t2_full_params params, const float * samples, int n_samples,
@@ -1209,7 +1237,7 @@ int t2_align(struct t2_context * ctx, struct t2_full_params params, const float 
     if (!text) {
         return -1;
     }
-    return run(ctx, params, samples, n_samples, text);
+    return run_abortable(ctx, params, samples, n_samples, text);
 }
 
 // ---------------------------------------------------------------------------

@@ -80,6 +80,10 @@ struct t2_context_params {
 typedef void (*t2_progress_callback)(struct t2_context * ctx, int progress /* 0-100 */, void * user_data);
 // called after each audio chunk is transcribed; return false to abort
 typedef bool (*t2_segment_callback)(struct t2_context * ctx, int i_segment, void * user_data);
+// (transcribe2kr) polled before every encoder run and decoder step; return true to stop now.
+// t2_full() then returns T2_ERR_ABORTED and keeps no results.
+typedef bool (*t2_abort_callback)(void * user_data);
+#define T2_ERR_ABORTED (-10)
 
 struct t2_full_params {
     const char *            language;        // ISO 639-1 code ("en", "zh", ...) or NULL / "auto"
@@ -112,6 +116,8 @@ struct t2_full_params {
                                             // only those near misses are replaced (greedy only)
     int            n_hotwords;
     float          hotword_bias;            // log-prob reward for a whole hotword, spread over its tokens (8.0)
+    t2_abort_callback abort_callback;       // optional: stop within one decoder step (see t2_abort_callback)
+    void *            abort_user_data;
 };
 
 // segment flags (transcribe2kr): what the loop guard detected and what it did

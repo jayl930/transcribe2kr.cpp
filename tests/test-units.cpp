@@ -9,6 +9,7 @@
 #include "t2-unicode.h"
 #include "t2-vad.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -193,9 +194,38 @@ static void test_silero_rules() {
     CHECK(t2_vad_chunks(near, 50 * 16000, sr, 0.5, 0.0, 35.0).size() == 2);
 }
 
+// (transcribe2kr) the bundled Silero weights load, and silence / steady noise are not speech
+static void test_silero_model() {
+#ifdef T2_SOURCE_DIR
+    t2_silero_model m;
+    std::string     err;
+    CHECK(m.load(std::string(T2_SOURCE_DIR) + "/assets/silero-vad-v6.gguf", err));
+    if (!err.empty()) {
+        fprintf(stderr, "%s\n", err.c_str());
+        return;
+    }
+    std::vector<float> x(16000 * 3, 0.0f);
+    auto p = t2_silero_probs(m, x.data(), (int64_t) x.size());
+    CHECK(p.size() == (x.size() + 511) / 512);
+    bool quiet = true;
+    for (float v : p) quiet = quiet && v < 0.1f;
+    CHECK(quiet);
+    uint32_t r = 1;
+    for (auto & v : x) {
+        r = r * 1664525u + 1013904223u;
+        v = 0.01f * ((float) (r >> 8) / 16777216.0f - 0.5f);
+    }
+    p = t2_silero_probs(m, x.data(), (int64_t) x.size());
+    float mx = 0.0f;
+    for (float v : p) mx = std::max(mx, v);
+    CHECK(mx < 0.3f);
+#endif
+}
+
 int main() {
     test_vad();
     test_silero_rules();
+    test_silero_model();
     test_torch_randn();
     test_unicode();
     test_ctc_align();

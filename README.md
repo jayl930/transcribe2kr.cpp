@@ -119,6 +119,10 @@ t2_silero_free(vad);
 t2_free(ctx);
 ```
 
+To cancel a run, set `p.abort_callback` (and `p.abort_user_data`): it is polled before every encoder run and
+decoder step, so `t2_full` returns `T2_ERR_ABORTED` within one step (well under a second with the 2B model) and keeps
+no results.
+
 The full API, including segment flags and log-probs, is in [`include/transcribe2.h`](include/transcribe2.h).
 Function names keep upstream's `t2_` prefix so upstream fixes can still be merged.
 
