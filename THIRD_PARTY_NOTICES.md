@@ -24,6 +24,7 @@ and modified for this project. Each file names its sources in its header.
 | `src/transcribe2.cpp` (beam search) | transformers — `generation/utils.py` (`GenerationMixin._beam_search`) | Apache-2.0 |
 | `src/transcribe2.cpp` (decoder prompt, joining of chunk transcripts) | transformers — `processing_cohere_asr_v2.py` | Apache-2.0 |
 | `src/t2-stream.cpp` (LocalAgreement policy, de-duplication of re-transcribed words) | whisper_streaming — `whisper_online.py` (`HypothesisBuffer`, `OnlineASRProcessor`) | MIT |
+| `src/t2-silero.cpp`, `scripts/convert-silero-vad.py` (Tact fork: Silero VAD v6 network and `get_speech_timestamps` rules, re-implemented in C++) | silero-vad — `src/silero_vad/utils_vad.py`, the 16 kHz model | MIT |
 | `tools/convert/convert.cpp`, `scripts/convert-hf-to-gguf.py` (mel filterbank) | transformers — `audio_utils.py` (`mel_filter_bank`, `hertz_to_mel`, `mel_to_hertz`), itself adapted from librosa (`librosa/core/convert.py`, `librosa/filters.py`) | Apache-2.0; ISC |
 
 Upstream copyright notices:
@@ -41,6 +42,7 @@ Upstream copyright notices:
 * **darts-clone** — <https://github.com/s-yata/darts-clone>, BSD 2-Clause License (text below)
 * **librosa** — <https://github.com/librosa/librosa>, ISC License (text below)
 * **whisper_streaming** — <https://github.com/ufal/whisper_streaming>, MIT License (text below)
+* **silero-vad** — <https://github.com/snakers4/silero-vad>, MIT License (text below)
 
 The Apache-licensed projects above do not ship a NOTICE file.
 
@@ -67,6 +69,8 @@ executables it builds. **Binary distributions must include their license texts**
   checkpoint repositories (FLEURS recordings, CC BY 4.0) and are downloaded, not redistributed.
 * **ffmpeg** — optionally executed as a separate program to decode non-WAV audio; it is not linked
   or distributed.
+* **Silero VAD weights** — `silero-vad-v6.gguf` is converted from `silero_vad_16k.safetensors`
+  (silero-vad package, MIT License); redistribute it with the silero-vad license text below.
 * **Python packages** used by `scripts/` (transformers, torch, torchaudio, numpy, gguf, safetensors, …)
   are development-time dependencies and are not distributed.
 
@@ -233,6 +237,32 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 MIT License
 
 Copyright (c) 2023 ÚFAL
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### silero-vad — MIT License
+
+```
+MIT License
+
+Copyright (c) 2020-present Silero Team
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

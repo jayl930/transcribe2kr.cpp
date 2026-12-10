@@ -3,6 +3,7 @@
 // transcribe2-cli: transcribe audio files with Cohere Transcribe 2
 #include "transcribe2.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -46,6 +47,9 @@ struct cli_params {
     std::vector<double>      chunk_bounds;
     std::vector<std::string> hotwords;
     float                    hotword_bias = 8.0f;
+    std::string              vad_model;
+    float                    vad_threshold = 0.3f;
+    bool                     vad_only      = false;
 };
 
 static void usage(const char * argv0) {
@@ -87,6 +91,9 @@ static void usage(const char * argv0) {
             "  --hotword WORD           favour this word or name while decoding (repeatable)\n"
             "  --hotword-bias X         log-prob reward for a whole hotword (8.0)\n"
             "  --chunks FILE            transcribe only these chunks: lines \"t0 t1\" in seconds\n"
+            "  --vad-model FILE         Silero VAD weights: transcribe only the speech it finds\n"
+            "  --vad-threshold X        Silero speech threshold (0.3)\n"
+            "  --vad-only               print the Silero speech regions and chunks, do not transcribe\n"
             "  -np, --no-prints         only print the transcript\n"
             "  -h,  --help\n",
             argv0);
@@ -188,6 +195,12 @@ static bool parse_args(int argc, char ** argv, cli_params & p) {
             p.hotwords.push_back(next("--hotword"));
         } else if (a == "--hotword-bias") {
             p.hotword_bias = (float) atof(next("--hotword-bias"));
+        } else if (a == "--vad-model") {
+            p.vad_model = next("--vad-model");
+        } else if (a == "--vad-threshold") {
+            p.vad_threshold = (float) atof(next("--vad-threshold"));
+        } else if (a == "--vad-only") {
+            p.vad_only = true;
         } else if (a == "--chunks") {
             FILE * f = fopen(next("--chunks"), "r");
             if (!f) {
@@ -373,6 +386,16 @@ int main(int argc, char ** argv) {
     fp.n_hotwords   = (int) hot.size();
     fp.hotword_bias = p.hotword_bias;
 
+    t2_silero * vad = nullptr;
+    if (!p.vad_model.empty()) {
+        vad = t2_silero_init(p.vad_model.c_str());
+        if (!vad) {
+            fprintf(stderr, "error: failed to load %s\n", p.vad_model.c_str());
+            t2_free(ctx);
+            return 1;
+        }
+    }
+
     int rc = 0;
     for (const auto & file : p.files) {
         float * pcm = nullptr;
@@ -386,7 +409,55 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "\n%s: %.2f s of audio, language %s, %s mode\n", file.c_str(), n / (double) T2_SAMPLE_RATE,
                     p.language.c_str(), p.clean ? "clean" : "verbatim");
         }
+        double * vad_bounds = nullptr;
+        if (vad) {
+            t2_vad_params vp = t2_vad_default_params();
+            vp.threshold     = p.vad_threshold;
+            const auto    tv = std::chrono::steady_clock::now();
+            const int     nc = t2_silero_chunks(vad, pcm, n, vp, &vad_bounds);
+            if (nc < 0) {
+                fprintf(stderr, "error: VAD failed on %s\n", file.c_str());
+                t2_free_audio(pcm);
+                rc = 1;
+                continue;
+            }
+            double speech = 0.0;
+            for (int i = 0; i < nc; ++i) {
+                speech += vad_bounds[2 * i + 1] - vad_bounds[2 * i];
+            }
+            if (!p.no_prints || p.vad_only) {
+                fprintf(stderr, "silero: %d chunks, %.1f of %.1f s, %.2f s\n", nc, speech, n / (double) T2_SAMPLE_RATE,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count());
+            }
+            if (p.vad_only) {
+                double * reg = nullptr;
+                const int nr = t2_silero_regions(vad, pcm, n, vp, &reg);
+                for (int i = 0; i < nr; ++i) {
+                    printf("region %.3f %.3f\n", reg[2 * i], reg[2 * i + 1]);
+                }
+                for (int i = 0; i < nc; ++i) {
+                    printf("chunk %.3f %.3f\n", vad_bounds[2 * i], vad_bounds[2 * i + 1]);
+                }
+                t2_vad_free(reg);
+                t2_vad_free(vad_bounds);
+                t2_free_audio(pcm);
+                continue;
+            }
+            if (nc == 0) {
+                printf("\n");
+                t2_vad_free(vad_bounds);
+                t2_free_audio(pcm);
+                continue;
+            }
+            fp.chunk_bounds   = vad_bounds;
+            fp.n_chunk_bounds = nc;
+        }
         const int res = p.align ? t2_align(ctx, fp, pcm, n, p.align_text.c_str()) : t2_full(ctx, fp, pcm, n);
+        if (vad) {
+            t2_vad_free(vad_bounds);
+            fp.chunk_bounds   = nullptr;
+            fp.n_chunk_bounds = 0;
+        }
         t2_free_audio(pcm);
         if (res != 0) {
             fprintf(stderr, "error: transcription of %s failed (%d)\n", file.c_str(), res);
@@ -472,6 +543,7 @@ int main(int argc, char ** argv) {
     if (!p.no_prints) {
         t2_print_timings(ctx);
     }
+    t2_silero_free(vad);
     t2_free(ctx);
     return rc;
 }

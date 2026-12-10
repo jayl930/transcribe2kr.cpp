@@ -46,6 +46,7 @@ add_library(transcribe2
     src/t2-stream.cpp
     src/t2-vad.cpp
     src/t2-guard.cpp
+    src/t2-silero.cpp
     third_party/utf8proc/utf8proc.c
 )
 set_source_files_properties(third_party/utf8proc/utf8proc.c PROPERTIES COMPILE_DEFINITIONS UTF8PROC_STATIC)
@@ -58,7 +59,7 @@ target_link_libraries(transcribe2 PRIVATE Threads::Threads)
 find_package(ZLIB REQUIRED) # (Tact fork) compression-ratio loop check
 target_link_libraries(transcribe2 PRIVATE ZLIB::ZLIB)
 if (APPLE)
-    target_link_libraries(transcribe2 PRIVATE "-framework Accelerate") # (Tact fork) token log-probs
+    target_link_libraries(transcribe2 PRIVATE "-framework Accelerate") # (Tact fork) token log-probs, Silero VAD
 endif()
 
 if (BUILD_SHARED_LIBS)
@@ -69,7 +70,7 @@ endif()
 if (T2_ALL_WARNINGS AND NOT MSVC)
     set_source_files_properties(
         src/transcribe2.cpp src/t2-common.cpp src/t2-audio.cpp src/t2-mel.cpp src/t2-model.cpp
-        src/t2-tokenizer.cpp src/t2-align.cpp src/t2-unicode.cpp src/t2-stream.cpp src/t2-vad.cpp src/t2-guard.cpp
+        src/t2-tokenizer.cpp src/t2-align.cpp src/t2-unicode.cpp src/t2-stream.cpp src/t2-vad.cpp src/t2-guard.cpp src/t2-silero.cpp
         PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wno-unused-parameter")
 endif()
 

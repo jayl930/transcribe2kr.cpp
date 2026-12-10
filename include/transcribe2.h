@@ -171,6 +171,48 @@ T2_API int          t2_full_n_unaligned_words(struct t2_context * ctx);
 T2_API const char * t2_full_get_unaligned_word_text(struct t2_context * ctx, int i);
 T2_API const char * t2_full_get_alignment_error(struct t2_context * ctx); // NULL if none
 
+// ---- (Tact fork) Silero VAD v6 ----
+//
+// Speech regions from Silero VAD (16 kHz model, CPU), and transcription chunks built from them
+// to pass as t2_full_params.chunk_bounds so silence is never decoded. Weights:
+// scripts/convert-silero-vad.py (Silero VAD is MIT licensed).
+//
+//     struct t2_silero * vad = t2_silero_init("silero-vad-v6.gguf");
+//     double * bounds = NULL;
+//     int n = t2_silero_chunks(vad, pcm, n_samples, t2_vad_default_params(), &bounds);
+//     p.chunk_bounds = bounds; p.n_chunk_bounds = n;   // n == 0: no speech
+//     t2_full(ctx, p, pcm, n_samples);
+//     t2_vad_free(bounds);
+
+struct t2_silero;
+
+struct t2_vad_params {
+    float  threshold;      // speech probability that starts speech (0.3)
+    float  neg_threshold;  // ... and below which it ends (< 0: threshold - 0.15)
+    int    min_speech_ms;  // shorter speech is dropped (250)
+    int    min_silence_ms; // silence that ends speech (100)
+    int    speech_pad_ms;  // padding of each region (30)
+    double bridge_s;       // chunks: regions closer than this are joined (2.0)
+    double pad_s;          // chunks: extra padding of the joined regions (0.25)
+    double max_chunk_s;    // chunks: regions are packed together up to this length (35)
+};
+
+T2_API struct t2_vad_params t2_vad_default_params(void);
+
+T2_API struct t2_silero * t2_silero_init(const char * path_model); // NULL on error
+T2_API void               t2_silero_free(struct t2_silero * vad);
+
+// speech probability of each 32 ms (512-sample) window; returns the count (< 0 on error),
+// *probs is released with t2_vad_free()
+T2_API int t2_silero_probs(struct t2_silero * vad, const float * samples, int n_samples, float ** probs);
+// speech regions: returns the count (< 0 on error), *bounds holds (t0, t1) pairs in seconds
+T2_API int t2_silero_regions(struct t2_silero * vad, const float * samples, int n_samples,
+                             struct t2_vad_params params, double ** bounds);
+// transcription chunks for t2_full_params.chunk_bounds: count (< 0 on error), (t0, t1) pairs in seconds
+T2_API int t2_silero_chunks(struct t2_silero * vad, const float * samples, int n_samples,
+                            struct t2_vad_params params, double ** bounds);
+T2_API void t2_vad_free(void * p);
+
 // ---- streaming (real-time) transcription ----
 //
 // Cohere Transcribe 2 is an offline model; streaming re-transcribes a sliding audio buffer

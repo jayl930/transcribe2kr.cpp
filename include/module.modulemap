@@ -1,0 +1,9 @@
+module transcribe2 {
+    header "transcribe2.h"
+    link "c++"
+    link "z"
+    link framework "Accelerate"
+    link framework "Metal"
+    link framework "Foundation"
+    export *
+}

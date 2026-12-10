@@ -5,6 +5,7 @@
 #include "t2-align.h"
 #include "t2-audio.h"
 #include "t2-mel.h"
+#include "t2-silero.h"
 #include "t2-unicode.h"
 #include "t2-vad.h"
 
@@ -149,8 +150,52 @@ static void test_vad() {
     CHECK(vad.n_frames() == 150 && !vad.is_speech(75));
 }
 
+// (Tact fork) Silero region and chunk rules, on synthetic probabilities
+static void test_silero_rules() {
+    const int sr = 16000, W = T2_SILERO_WINDOW;
+    // 10 s: speech in windows [50, 150) (1.6-4.8 s), a 0.5 s dip, speech [166, 250), then silence
+    std::vector<float> p(313, 0.02f);
+    for (int i = 50; i < 150; ++i) p[i] = 0.9f;
+    for (int i = 166; i < 250; ++i) p[i] = 0.9f;
+    t2_vad_rules r;
+    r.threshold = 0.3f;
+    auto reg = t2_vad_regions(p, 313 * W, sr, r);
+    CHECK(reg.size() == 2);
+    if (reg.size() == 2) {
+        CHECK(reg[0].first == 50 * W - 480);   // 30 ms pad
+        CHECK(reg[0].second == 150 * W + 480);
+        CHECK(reg[1].first == 166 * W - 480);
+    }
+    // a 64 ms dip (< 100 ms min silence) does not end speech
+    std::vector<float> q(313, 0.02f);
+    for (int i = 50; i < 250; ++i) q[i] = (i == 100 || i == 101) ? 0.05f : 0.9f;
+    CHECK(t2_vad_regions(q, 313 * W, sr, r).size() == 1);
+    // too short speech (< 250 ms) is dropped
+    std::vector<float> s(313, 0.02f);
+    for (int i = 50; i < 55; ++i) s[i] = 0.9f;
+    CHECK(t2_vad_regions(s, 313 * W, sr, r).empty());
+    // speech to the end of the audio is kept
+    std::vector<float> e(313, 0.02f);
+    for (int i = 300; i < 313; ++i) e[i] = 0.9f;
+    auto re = t2_vad_regions(e, 313 * W, sr, r);
+    CHECK(re.size() == 1 && re[0].second == 313 * W);
+    // chunks: the 0.5 s gap is bridged, padded by 0.25 s
+    auto ch = t2_vad_chunks(reg, 313 * W, sr, 2.0, 0.25, 35.0);
+    CHECK(ch.size() == 1);
+    if (ch.size() == 1) {
+        CHECK(ch[0].first == reg[0].first - 4000);
+        CHECK(ch[0].second == reg[1].second + 4000);
+    }
+    // regions 3 s apart stay separate, and so do regions 1 s apart with a 0.5 s bridge
+    std::vector<std::pair<int64_t, int64_t>> far = { { 0, 16000 }, { 64000, 80000 } };
+    CHECK(t2_vad_chunks(far, 200000, sr, 2.0, 0.25, 35.0).size() == 2);
+    std::vector<std::pair<int64_t, int64_t>> near = { { 0, 30 * 16000 }, { 31 * 16000, 40 * 16000 } };
+    CHECK(t2_vad_chunks(near, 50 * 16000, sr, 0.5, 0.0, 35.0).size() == 2);
+}
+
 int main() {
     test_vad();
+    test_silero_rules();
     test_torch_randn();
     test_unicode();
     test_ctc_align();
