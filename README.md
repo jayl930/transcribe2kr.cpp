@@ -84,7 +84,7 @@ Transcribe a Korean meeting with everything on:
 | `--hotword WORD`, `--hotword-bias X` | Names or terms to favour (repeatable; bias 8.0) |
 
 All upstream options still work: `-l`, `--clean`, `-wt`, `-otxt -ojson -osrt -ovtt`, `-b N`,
-forced alignment and streaming. See [the upstream README](docs/upstream-README.zh-TW.md).
+forced alignment and streaming. See [the upstream README](docs/upstream-README.zh-TW.md) (Chinese) and the English [design](docs/feasibility-and-design.md) and [streaming](docs/streaming.md) notes.
 
 ## C API
 
@@ -138,7 +138,7 @@ scripts/convert-silero-vad.py   makes the weights file from the silero-vad packa
 scripts/build-xcframework.sh    macOS framework build
 ```
 
-Changes inside upstream files are marked `(Tact fork)`.
+Changes inside upstream files are marked `(transcribe2kr)`.
 
 ## License
 
