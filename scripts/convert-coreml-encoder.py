@@ -204,7 +204,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model", help="folder with config.json and model.safetensors")
     ap.add_argument("-o", "--output", required=True, help="folder to create")
-    ap.add_argument("--windows", type=int, nargs="+", default=[438], help="window lengths in encoder frames (80 ms)")
+    ap.add_argument("--windows", type=int, nargs="+", default=[150, 438],
+                    help="window lengths in encoder frames (80 ms); a chunk runs in the shortest that fits")
     ap.add_argument("--type", choices=["int8", "f16", "f32"], default="int8", help="f16 and f32 are for validation")
     ap.add_argument("--only", type=int, nargs="+", help="convert only these parts")
     ap.add_argument("--every-block", action="store_true", help="also output every block (validation)")
