@@ -42,6 +42,11 @@
 #include <string>
 #include <vector>
 
+#ifdef T2_USE_ACCELERATE
+#include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
+#endif
+
 // ---------------------------------------------------------------------------
 // params
 // ---------------------------------------------------------------------------
@@ -166,6 +171,24 @@ static void reset_results(t2_context * ctx) {
     ctx->has_align_error = false;
 }
 
+int32_t t2_greedy_token(const float * logits, int n_vocab) {
+#ifdef T2_USE_ACCELERATE
+    // vDSP_maxvi picks the first maximum for unit stride, but its NaN
+    // handling differs from max_element. Keep this check vectorizable.
+    bool has_nan = false;
+    for (int i = 0; i < n_vocab; ++i) {
+        has_nan |= std::isnan(logits[i]);
+    }
+    if (!has_nan) {
+        float value;
+        vDSP_Length index;
+        vDSP_maxvi(logits, 1, &value, &index, n_vocab);
+        return (int32_t) index;
+    }
+#endif
+    return (int32_t) (std::max_element(logits, logits + n_vocab) - logits);
+}
+
 // Greedy decoding of `n_seq` sequences (decoder slots 0 .. n_seq-1) in lockstep. Every sequence
 // starts with the same prompt and stops at <|endoftext|> or when it reaches max_length tokens.
 int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int max_length, int n_seq,
@@ -188,18 +211,34 @@ int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int 
     std::vector<bool> done = skip;
     int n_past = (int) prompt.size();
     int n_active_seq = n_seq; // sequences in the batch: up to the last unfinished one
+    // A shrinking batch discards any pending steps. Without a second
+    // scheduler, keep multi-chunk decodes at four steps and use the extra
+    // step for a single chunk. With one, Metal starts each chain without
+    // waiting for the CPU, so shorter chains discard less after the end.
+    t2_decoder_graph step;
+    if (rt.sched_alt) {
+        step.lookahead = n_seq == 1 ? 1 : 2;
+    } else {
+        step.lookahead = n_seq == 1 ? t2_decoder_graph::max_steps : 4;
+    }
     while (true) {
         if (dump && !done[0]) {
             dump_logits.insert(dump_logits.end(), logits.begin(), logits.begin() + n_vocab);
             t2_dump("dec_logits_gen", dump_logits.data(), { (int64_t) (dump_logits.size() / n_vocab), n_vocab });
         }
-        input.assign(n_active_seq, ctx->vocab.eos_id);
+        // An already finished slot will never contribute another token.
+        // Keep its predicted input so it cannot invalidate the other slots.
+        if (step.next_pos == n_past && (int) step.predicted.size() == n_active_seq) {
+            input = step.predicted;
+        } else {
+            input.assign(n_active_seq, ctx->vocab.eos_id);
+        }
         for (int s = 0; s < n_active_seq; ++s) {
             if (done[s]) {
                 continue;
             }
             const float * l = logits.data() + (size_t) s * n_vocab;
-            const int32_t next = (int32_t) (std::max_element(l, l + n_vocab) - l);
+            const int32_t next = t2_greedy_token(l, n_vocab);
             if (next == ctx->vocab.eos_id) {
                 done[s] = true;
                 continue;
@@ -216,7 +255,7 @@ int t2_greedy_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int 
         if (n_active_seq == 0) {
             break;
         }
-        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits)) {
+        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits, &step, max_length - n_past - 1)) {
             return -1;
         }
         ++n_past;
@@ -241,17 +280,15 @@ struct beam_chunk {
     bool                              done       = false;
 };
 
-struct beam_cand {
-    float   score;
-    int32_t beam;
-    int32_t token;
-};
-
 void log_softmax_f32(const float * x, int n, float * out) {
     float mx = -INFINITY;
+#ifdef T2_USE_ACCELERATE
+    vDSP_maxv(x, 1, &mx, n);
+#else
     for (int i = 0; i < n; ++i) {
         mx = std::max(mx, x[i]);
     }
+#endif
     double sum = 0.0;
     for (int i = 0; i < n; ++i) {
         sum += std::exp((double) (x[i] - mx));
@@ -262,37 +299,87 @@ void log_softmax_f32(const float * x, int n, float * out) {
     }
 }
 
-// one step for one chunk: logits [N][V] of the running beams -> parents / tokens of the next running beams
-void beam_step(beam_chunk & bc, const float * logits, int n_vocab, int cur_len, int prompt_len, int max_length,
-               int32_t eos, float length_penalty, int32_t * parents, int32_t * tokens) {
-    const int N = (int) bc.running.size();
-    const int K = 2 * N; // max(2, 1 + n_eos) * num_beams
+} // namespace
 
-    // the top K continuations over all beams (scores = running score + log-prob)
-    std::vector<beam_cand> all;
-    all.reserve((size_t) N * K);
-    std::vector<float> lp(n_vocab);
-    std::vector<int32_t> idx(n_vocab);
-    for (int b = 0; b < N; ++b) {
-        log_softmax_f32(logits + (size_t) b * n_vocab, n_vocab, lp.data());
-        for (int v = 0; v < n_vocab; ++v) {
-            lp[v] += bc.running_scores[b];
-            idx[v] = v;
-        }
-        std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int32_t a, int32_t c) {
-            return lp[a] > lp[c] || (lp[a] == lp[c] && a < c);
-        });
-        for (int k = 0; k < K; ++k) {
-            all.push_back({ lp[idx[k]], b, idx[k] });
-        }
-    }
-    std::stable_sort(all.begin(), all.end(), [&](const beam_cand & a, const beam_cand & c) {
+std::vector<t2_beam_candidate> t2_beam_candidates(const float * logits, int n_vocab,
+                                                  const std::vector<float> & running_scores, int n_threads) {
+    const int N = (int) running_scores.size();
+    const int K = 2 * N;
+    const int per_beam = std::min(n_vocab, K);
+    std::vector<t2_beam_candidate> all((size_t) N * per_beam);
+    int jobs = 1;
+#ifdef T2_USE_ACCELERATE
+    jobs = std::max(1, std::min(n_threads, N));
+#endif
+    auto better = [](const t2_beam_candidate & a, const t2_beam_candidate & c) {
         if (a.score != c.score) {
             return a.score > c.score;
         }
-        return (int64_t) a.beam * n_vocab + a.token < (int64_t) c.beam * n_vocab + c.token;
-    });
+        return a.beam != c.beam ? a.beam < c.beam : a.token < c.token;
+    };
+    // Each task owns its scratch space and writes only its beams' candidate ranges.
+    auto score_rows = [&](size_t job) {
+        std::vector<float> lp(n_vocab);
+#ifndef T2_USE_ACCELERATE
+        std::vector<int32_t> idx(n_vocab);
+#endif
+        for (int b = (int) job; b < N; b += jobs) {
+            log_softmax_f32(logits + (size_t) b * n_vocab, n_vocab, lp.data());
+#ifdef T2_USE_ACCELERATE
+            for (int v = 0; v < n_vocab; ++v) {
+                lp[v] += running_scores[b];
+            }
+            // Keep the worst retained candidate at the root. Later tokens
+            // lose ties, and the final sort below orders all retained rows.
+            auto first = all.begin() + (size_t) b * per_beam;
+            auto last = first + per_beam;
+            for (int v = 0; v < per_beam; ++v) {
+                first[v] = { lp[v], b, v };
+            }
+            std::make_heap(first, last, better);
+            for (int v = per_beam; v < n_vocab; ++v) {
+                if (lp[v] > first->score) {
+                    std::pop_heap(first, last, better);
+                    *(last - 1) = { lp[v], b, v };
+                    std::push_heap(first, last, better);
+                }
+            }
+#else
+            for (int v = 0; v < n_vocab; ++v) {
+                lp[v] += running_scores[b];
+                idx[v] = v;
+            }
+            std::partial_sort(idx.begin(), idx.begin() + per_beam, idx.end(), [&](int32_t a, int32_t c) {
+                return lp[a] > lp[c] || (lp[a] == lp[c] && a < c);
+            });
+            for (int k = 0; k < per_beam; ++k) {
+                all[(size_t) b * per_beam + k] = { lp[idx[k]], b, idx[k] };
+            }
+#endif
+        }
+    };
+    if (jobs == 1) {
+        score_rows(0);
+#ifdef T2_USE_ACCELERATE
+    } else {
+        dispatch_apply_f(jobs, DISPATCH_APPLY_AUTO, &score_rows, [](void * ctx, size_t i) {
+            (*static_cast<decltype(score_rows) *>(ctx))(i);
+        });
+#endif
+    }
+    std::stable_sort(all.begin(), all.end(), better);
     all.resize(K);
+    return all;
+}
+
+namespace {
+
+// one step for one chunk: logits [N][V] of the running beams -> parents / tokens of the next running beams
+void beam_step(beam_chunk & bc, const float * logits, int n_vocab, int cur_len, int prompt_len, int max_length,
+               int32_t eos, float length_penalty, int32_t * parents, int32_t * tokens, int n_threads) {
+    const int N = (int) bc.running.size();
+    const int K = 2 * N; // max(2, 1 + n_eos) * num_beams
+    const auto all = t2_beam_candidates(logits, n_vocab, bc.running_scores, n_threads);
 
     std::vector<bool> hits(K);
     bool all_hit = true;
@@ -340,7 +427,7 @@ void beam_step(beam_chunk & bc, const float * logits, int n_vocab, int cur_len, 
     std::vector<std::vector<int32_t>> new_running(N);
     std::vector<float> new_scores(N);
     for (int i = 0; i < N; ++i) {
-        const beam_cand & c = all[order[i]];
+        const auto & c = all[order[i]];
         new_running[i] = bc.running[c.beam];
         new_running[i].push_back(c.token);
         new_scores[i] = run_scores[order[i]];
@@ -371,7 +458,8 @@ void beam_step(beam_chunk & bc, const float * logits, int n_vocab, int cur_len, 
 
 // Beam search over `n_chunks` chunks whose beams occupy the decoder slots [c*N, c*N + N).
 static int beam_decode(t2_context * ctx, const std::vector<int32_t> & prompt, int max_length, int n_chunks, int N,
-                       float length_penalty, const std::vector<bool> & skip, std::vector<std::vector<int32_t>> & out) {
+                       float length_penalty, const std::vector<bool> & skip, std::vector<std::vector<int32_t>> & out,
+                       int n_threads) {
     auto & rt    = ctx->rt;
     auto & model = ctx->model;
     const int     n_vocab = model.hp.n_vocab;
@@ -401,6 +489,10 @@ static int beam_decode(t2_context * ctx, const std::vector<int32_t> & prompt, in
     int cur_len  = P;
     int n_active = n_chunks; // chunks in the batch: up to the last unfinished one
     std::vector<int32_t> parents(N), tokens(N);
+    // Shared KV reordering does not reset the scheduler. Reuse just one
+    // indexed step per call: beam parents still depend on the CPU scores.
+    t2_decoder_graph step;
+    auto * graph = t2_shared_kv_reorder(rt, model) ? &step : nullptr;
     while (true) {
         const int n_slots = n_active * N;
         std::vector<int32_t> src(n_slots), next(n_slots, eos);
@@ -412,7 +504,7 @@ static int beam_decode(t2_context * ctx, const std::vector<int32_t> & prompt, in
                 continue;
             }
             beam_step(bc[c], logits.data() + (size_t) c * N * n_vocab, n_vocab, cur_len, P, max_length, eos,
-                      length_penalty, parents.data(), tokens.data());
+                      length_penalty, parents.data(), tokens.data(), n_threads);
             for (int b = 0; b < N; ++b) {
                 src[c * N + b]  = c * N + parents[b];
                 next[c * N + b] = tokens[b];
@@ -426,7 +518,7 @@ static int beam_decode(t2_context * ctx, const std::vector<int32_t> & prompt, in
         }
         // the caches hold positions [0, cur_len); the new tokens go to position cur_len
         if (!t2_kv_reorder(rt, model, src.data(), n_active * N, cur_len) ||
-            !t2_decode(rt, model, next.data(), 1, cur_len, n_active * N, logits)) {
+            !t2_decode(rt, model, next.data(), 1, cur_len, n_active * N, logits, graph)) {
             return -1;
         }
         ++cur_len;
@@ -538,11 +630,26 @@ static int greedy_decode_ex(t2_context * ctx, const std::vector<int32_t> & promp
     std::vector<float>  ebuf;
     std::vector<std::vector<int>> active(n_seq); // hotword trie nodes reached by each sequence
     const bool hot = trie && !trie->empty();
+    // Reuse upstream's single-token decoder graph (Metal: speculative argmax chains). A token chosen
+    // differently from the argmax (hotword bonus, sampling) only discards the speculated steps.
+    t2_decoder_graph step;
+    if (temperature > 0.0f) {
+        step.lookahead = 1;
+    } else if (rt.sched_alt) {
+        step.lookahead = n_seq == 1 ? 1 : 2;
+    } else {
+        step.lookahead = n_seq == 1 ? t2_decoder_graph::max_steps : 4;
+    }
     while (true) {
         if (ctx->should_abort()) {
             return T2_ERR_ABORTED;
         }
-        input.assign(n_active_seq, ctx->vocab.eos_id);
+        // a finished slot keeps its predicted input so it cannot invalidate the other slots
+        if (step.next_pos == n_past && (int) step.predicted.size() == n_active_seq) {
+            input = step.predicted;
+        } else {
+            input.assign(n_active_seq, ctx->vocab.eos_id);
+        }
         for (int s = 0; s < n_active_seq; ++s) {
             if (done[s]) {
                 continue;
@@ -636,7 +743,13 @@ static int greedy_decode_ex(t2_context * ctx, const std::vector<int32_t> & promp
         if (n_active_seq == 0) {
             break;
         }
-        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits)) {
+        int steps_left = 1;
+        for (int s = 0; s < n_active_seq; ++s) {
+            if (!done[s]) {
+                steps_left = std::max(steps_left, max_len[s] - n_past - 1);
+            }
+        }
+        if (!t2_decode(rt, model, input.data(), 1, n_past, n_active_seq, logits, &step, steps_left)) {
             return -1;
         }
         ++n_past;
@@ -771,6 +884,11 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
 
     std::vector<std::string> errors;
     const int n_batch = std::max(1, ctx->rt.n_seq_max);
+    // upstream allocates the decoder KV caches on demand; size them for a full batch
+    // (split and hotword re-decodes reuse the same slots)
+    if (!t2_prepare_kv(ctx->rt, model, n_batch)) {
+        return -3;
+    }
     std::vector<float> feats;
     bool aborted = false;
 
@@ -909,8 +1027,12 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                             const auto targets = t2_alignment_targets(vocab, r.seg.text, language);
                             std::vector<std::string> unaligned;
                             std::string              err;
-                            t2_align_chunk(ap, targets, enc[b].ctc_logits.data(), enc[b].n_enc, hp.n_ctc_vocab,
-                                           vocab.blank_id,
+                            t2_align_classes         classes;
+                            classes.init(targets, vocab.blank_id);
+                            if (!t2_project_ctc(ctx->rt, model, enc[b], classes.ids)) {
+                                return -3;
+                            }
+                            t2_align_chunk(ap, targets, classes, enc[b].ctc_logits.data(), enc[b].n_enc, enc[b].n_ctc,
                                            align_out == T2_ALIGN_OUT_BOUNDARY ? enc[b].bnd_logits.data() : nullptr,
                                            enc[b].n_mel, r.words, unaligned, err);
                             for (auto & w : r.words) {
@@ -1067,45 +1189,105 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
     ap.min_duration       = hp.min_dur_frames;
 
     std::vector<float>       feats;
+    std::vector<std::vector<float>> group_feats; // features of every chunk of a batched encoder group
     double                   word_offset_s = 0.0; // transformers offsets each chunk by its mel frames * hop
     std::vector<std::string> errors;
     const int                n_chunks = (int) chunks.size();
     const int                n_beams  = forced ? 1 : std::max(1, std::min(params.beam_size, ctx->rt.n_seq_max));
     const int                n_batch  = forced ? 1 : std::max(1, ctx->rt.n_seq_max / n_beams);
+    if (!forced && !t2_prepare_kv(ctx->rt, model, std::min(n_chunks, n_batch) * n_beams)) {
+        return -3;
+    }
     if (params.beam_size > ctx->rt.n_seq_max) {
         T2_LOG_WARN("%s: beam size %d limited to the decoder batch capacity %d (t2_context_params.n_batch)\n",
                     __func__, params.beam_size, ctx->rt.n_seq_max);
     }
     bool                     aborted  = false;
 
+    // Forced alignment has one chunk per group and no decoder. Keep the
+    // frame count with its chunk so a prepared input can cross that boundary.
+    std::vector<int> frame_counts(n_chunks, -1); // -1: pending, 0: too short
     for (int g0 = 0; g0 < n_chunks && !aborted; g0 += n_batch) {
         const int n_group = std::min(n_batch, n_chunks - g0);
         if (ctx->should_abort()) {
             return T2_ERR_ABORTED;
         }
         std::vector<t2_encoder_out> enc(n_group);
-        std::vector<int>            n_frames(n_group, 0);
+        int * n_frames = frame_counts.data() + g0;
 
-        // encode every chunk of the group into its decoder slot
-        for (int b = 0; b < n_group; ++b) {
+        auto prepare_mel = [&](int b) {
             const auto & ch = chunks[g0 + b];
             const int64_t t_mel = t2_time_us();
             n_frames[b] = t2_compute_features(hp.mel, model.mel_filters.data(), model.window.data(),
                                               samples + ch.start, ch.end - ch.start, params.dither, n_threads, feats);
             ctx->t_mel_us += t2_time_us() - t_mel;
+        };
+
+        // Metal can run the chunks of a group through one encoder graph. Their
+        // features are computed first, without overlapping the GPU.
+        const bool batch_enc = !forced && n_group > 1 && t2_can_batch_encode(ctx->rt, model, align_out);
+        if (batch_enc) {
+            group_feats.resize(n_group);
+            std::vector<t2_encoder_chunk> batch;
+            std::vector<t2_encoder_out *> outs;
+            for (int b = 0; b < n_group; ++b) {
+                const auto & ch = chunks[g0 + b];
+                const int64_t t_mel = t2_time_us();
+                n_frames[b] = t2_compute_features(hp.mel, model.mel_filters.data(), model.window.data(),
+                                                  samples + ch.start, ch.end - ch.start, params.dither, n_threads,
+                                                  group_feats[b]);
+                ctx->t_mel_us += t2_time_us() - t_mel;
+                if (n_frames[b] == 0) {
+                    for (int s = 0; s < n_beams; ++s) {
+                        ctx->rt.n_enc[b * n_beams + s] = 0;
+                    }
+                } else if (t2_encoder_frames(model, n_frames[b]) < t2_enc_batch_min_frames) {
+                    if (!t2_encode(ctx->rt, model, group_feats[b].data(), n_frames[b], align_out, b * n_beams,
+                                   n_beams, enc[b], {}, nullptr, true)) {
+                        return -3;
+                    }
+                } else {
+                    batch.push_back({ group_feats[b].data(), n_frames[b], b * n_beams });
+                    outs.push_back(&enc[b]);
+                }
+            }
+            for (size_t i = 0; i < batch.size(); i += t2_enc_batch_max_chunks) {
+                const size_t n = std::min(batch.size() - i, (size_t) t2_enc_batch_max_chunks);
+                const std::vector<t2_encoder_chunk> part(batch.begin() + i, batch.begin() + i + n);
+                const std::vector<t2_encoder_out *> part_outs(outs.begin() + i, outs.begin() + i + n);
+                const bool ok = n == 1 ? t2_encode(ctx->rt, model, part[0].mel, part[0].n_frames, align_out,
+                                                   part[0].slot, n_beams, *part_outs[0], {}, nullptr, true)
+                                       : t2_encode_batch(ctx->rt, model, part, align_out, n_beams, part_outs);
+                if (!ok) {
+                    return -3;
+                }
+            }
+        }
+
+        // Encode in order. The previous encoder may have already prepared
+        // this chunk in the same feature buffer while the GPU was busy.
+        for (int b = 0; !batch_enc && b < n_group; ++b) {
+            if (n_frames[b] < 0) {
+                prepare_mel(b);
+            }
             if (n_frames[b] == 0) {
                 for (int s = 0; !forced && s < n_beams; ++s) {
                     ctx->rt.n_enc[b * n_beams + s] = 0;
                 }
                 continue;
             }
+            auto prepare_next = [&]() {
+                if (b + 1 < n_group || (forced && g0 + b + 1 < n_chunks)) {
+                    prepare_mel(b + 1);
+                }
+            };
             if (!t2_encode(ctx->rt, model, feats.data(), n_frames[b], align_out, forced ? -1 : b * n_beams, n_beams,
-                           enc[b])) {
+                           enc[b], prepare_next, forced ? &fa_classes.ids : nullptr, !forced)) {
                 return -3;
             }
             if (forced) {
                 fa_chunks.emplace_back();
-                t2_align_collect(fa_classes, enc[b].ctc_logits.data(), enc[b].n_enc, hp.n_ctc_vocab, enc[b].n_mel,
+                t2_align_collect(fa_classes, enc[b].ctc_logits.data(), enc[b].n_enc, enc[b].n_ctc, enc[b].n_mel,
                                  hp.sub_factor, align_out == T2_ALIGN_OUT_BOUNDARY ? enc[b].bnd_logits.data() : nullptr,
                                  fa_chunks.back());
                 enc[b].ctc_logits.clear();
@@ -1122,7 +1304,7 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
                 skip[b] = n_frames[b] == 0;
             }
             const int rc = n_beams > 1
-                ? beam_decode(ctx, prompt, max_length, n_group, n_beams, params.length_penalty, skip, tokens)
+                ? beam_decode(ctx, prompt, max_length, n_group, n_beams, params.length_penalty, skip, tokens, n_threads)
                 : t2_greedy_decode(ctx, prompt, max_length, n_group, skip, tokens);
             if (rc != 0) {
                 return -4;
@@ -1146,7 +1328,12 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
                     std::vector<t2_timed_word> timed;
                     std::vector<std::string>   unaligned;
                     std::string                err;
-                    t2_align_chunk(ap, targets, enc[b].ctc_logits.data(), enc[b].n_enc, hp.n_ctc_vocab, vocab.blank_id,
+                    t2_align_classes classes;
+                    classes.init(targets, vocab.blank_id);
+                    if (!t2_project_ctc(ctx->rt, model, enc[b], classes.ids)) {
+                        return -3;
+                    }
+                    t2_align_chunk(ap, targets, classes, enc[b].ctc_logits.data(), enc[b].n_enc, enc[b].n_ctc,
                                    align_out == T2_ALIGN_OUT_BOUNDARY ? enc[b].bnd_logits.data() : nullptr,
                                    enc[b].n_mel, timed, unaligned, err);
                     for (auto & w : timed) {
@@ -1409,18 +1596,13 @@ int t2_load_audio_file(const char * path, float ** samples, int * n_samples) {
     if (!path || !samples || !n_samples) {
         return -1;
     }
-    std::vector<float> pcm;
     std::string err;
-    if (!t2_load_audio(path, T2_SAMPLE_RATE, pcm, err)) {
+    float * pcm = t2_load_audio(path, T2_SAMPLE_RATE, *n_samples, err);
+    if (!pcm) {
         T2_LOG_ERROR("%s\n", err.c_str());
         return -1;
     }
-    *samples = (float *) malloc(sizeof(float) * std::max<size_t>(1, pcm.size()));
-    if (!*samples) {
-        return -1;
-    }
-    memcpy(*samples, pcm.data(), sizeof(float) * pcm.size());
-    *n_samples = (int) pcm.size();
+    *samples = pcm;
     return 0;
 }
 

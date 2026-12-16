@@ -23,6 +23,11 @@
 #include <random>
 #include <thread>
 
+#ifdef T2_USE_ACCELERATE
+#include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
+#endif
+
 // NOTE: this file must not be compiled with -ffast-math: the dither has to reproduce
 // PyTorch's float32 arithmetic exactly.
 
@@ -30,10 +35,79 @@
 // torch.randn (CPU, float32) — aten/src/ATen/native/cpu/DistributionTemplates.h: normal_fill
 // ---------------------------------------------------------------------------
 
-static inline float torch_uniform_float(std::mt19937 & gen) {
-    // at::uniform_real_distribution<float>: 24 random bits scaled to [0, 1)
-    return (float) ((gen() & ((1u << 24) - 1)) * (1.0 / (1u << 24)));
+// at::uniform_real_distribution<float>: 24 random bits scaled to [0, 1)
+static inline float torch_uniform_float(uint32_t bits) {
+    return (bits & 0xffffffu) * 0x1p-24f;
 }
+
+#if defined(T2_USE_ACCELERATE) && defined(__aarch64__)
+// Generate a block at a time so Apple Clang can vectorize the MT19937
+// recurrence and tempering separately, without wrapping indices per sample.
+class torch_uniforms {
+    using mt = std::mt19937;
+    static constexpr int N = mt::state_size;
+    static constexpr int M = mt::shift_size;
+    uint32_t state[N];
+    int pos = N;
+
+    static uint32_t twist(uint32_t a, uint32_t b, uint32_t other) {
+        const uint32_t y = (a & 0x80000000u) | (b & 0x7fffffffu);
+        return other ^ (y >> 1) ^ ((0u - (y & 1u)) & mt::xor_mask);
+    }
+
+    void advance() {
+        // The second range reads words already updated in this block.
+        for (int i = 0; i < N - M; ++i) {
+            state[i] = twist(state[i], state[i + 1], state[i + M]);
+        }
+        for (int i = N - M; i < N - 1; ++i) {
+            state[i] = twist(state[i], state[i + 1], state[i + M - N]);
+        }
+        state[N - 1] = twist(state[N - 1], state[0], state[M - 1]);
+        pos = 0;
+    }
+
+public:
+    explicit torch_uniforms(uint32_t seed) {
+        state[0] = seed;
+        for (int i = 1; i < N; ++i) {
+            const uint32_t x = state[i - 1];
+            state[i] = mt::initialization_multiplier * (x ^ (x >> 30)) + i;
+        }
+    }
+
+    void fill(float * out, int64_t n) {
+        while (n > 0) {
+            if (pos == N) {
+                advance();
+            }
+            const int count = (int) std::min<int64_t>(n, N - pos);
+            for (int i = 0; i < count; ++i) {
+                uint32_t x = state[pos + i];
+                x ^= x >> mt::tempering_u;
+                x ^= (x << mt::tempering_s) & mt::tempering_b;
+                x ^= (x << mt::tempering_t) & mt::tempering_c;
+                x ^= x >> mt::tempering_l;
+                out[i] = torch_uniform_float(x);
+            }
+            pos += count;
+            out += count;
+            n -= count;
+        }
+    }
+};
+#else
+class torch_uniforms {
+    std::mt19937 gen;
+public:
+    explicit torch_uniforms(uint32_t seed) : gen(seed) {}
+    void fill(float * out, int64_t n) {
+        for (int64_t i = 0; i < n; ++i) {
+            out[i] = torch_uniform_float(gen());
+        }
+    }
+};
+#endif
 
 static void torch_normal_fill_16(float * data) {
     for (int j = 0; j < 8; ++j) {
@@ -46,28 +120,49 @@ static void torch_normal_fill_16(float * data) {
     }
 }
 
-void t2_torch_randn(uint64_t seed, int64_t n, float * out) {
-    std::mt19937 gen((uint32_t) (seed & 0xffffffffu)); // at::mt19937 seeds like std::mt19937
+static void transform_normals(float * out, int64_t n, int n_threads) {
+    // The generator is serial, but each 16-value Box-Muller block is independent.
+    // Keep at least 16K samples per task to amortize dispatch on short clips.
+#ifdef T2_USE_ACCELERATE
+    const int64_t jobs = std::min<int64_t>(n_threads, n / 16384);
+    if (jobs > 1) {
+        struct batch {
+            float * data;
+            int64_t blocks, jobs;
+        } work{ out, n / 16, jobs };
+        dispatch_apply_f(jobs, DISPATCH_APPLY_AUTO, &work, [](void * ctx, size_t i) {
+            const auto & w = *static_cast<const batch *>(ctx);
+            const int64_t first = w.blocks * (int64_t) i / w.jobs;
+            const int64_t end = w.blocks * (int64_t) (i + 1) / w.jobs;
+            for (int64_t j = first; j < end; ++j) {
+                torch_normal_fill_16(w.data + j * 16);
+            }
+        });
+        return;
+    }
+#endif
+    for (int64_t i = 0; i + 15 < n; i += 16) {
+        torch_normal_fill_16(out + i);
+    }
+}
+
+void t2_torch_randn(uint64_t seed, int64_t n, float * out, int n_threads) {
     if (n < 16) {
         // PyTorch uses a different (serial) path for tiny tensors; never needed for real audio
+        std::mt19937 gen((uint32_t) seed);
         std::normal_distribution<float> nd;
         for (int64_t i = 0; i < n; ++i) {
             out[i] = nd(gen);
         }
         return;
     }
-    for (int64_t i = 0; i < n; ++i) {
-        out[i] = torch_uniform_float(gen);
-    }
-    for (int64_t i = 0; i + 15 < n; i += 16) {
-        torch_normal_fill_16(out + i);
-    }
+    torch_uniforms gen((uint32_t) seed);
+    gen.fill(out, n);
+    transform_normals(out, n, n_threads);
     if (n % 16 != 0) {
         // the last 16 values are recomputed from fresh uniforms
         float * p = out + n - 16;
-        for (int i = 0; i < 16; ++i) {
-            p[i] = torch_uniform_float(gen);
-        }
+        gen.fill(p, 16);
         torch_normal_fill_16(p);
     }
 }
@@ -78,16 +173,43 @@ void t2_torch_randn(uint64_t seed, int64_t n, float * out) {
 
 namespace {
 
+// Match torch's float32 magnitude and rounding before squaring.
+float bin_power(double real, double imag) {
+    const float re  = (float) real;
+    const float im  = (float) imag;
+    const float mag = std::sqrt(re * re + im * im);
+    return mag * mag;
+}
+
 struct fft_plan {
     int n = 0;
     std::vector<int> rev;
     std::vector<std::complex<double>> tw; // exp(-2*pi*i*k/n), k < n/2
+#ifdef T2_USE_ACCELERATE
+    FFTSetupD setup = nullptr;
+    vDSP_Length log2n = 0;
+    std::vector<double> packed;
+
+    ~fft_plan() { vDSP_destroy_fftsetupD(setup); }
+    fft_plan(const fft_plan &) = delete;
+    fft_plan & operator=(const fft_plan &) = delete;
+#endif
 
     explicit fft_plan(int n_) : n(n_) {
         int bits = 0;
         while ((1 << bits) < n) {
             ++bits;
         }
+#ifdef T2_USE_ACCELERATE
+        if (n >= 4) {
+            log2n = bits;
+            packed.resize(n);
+            setup = vDSP_create_fftsetupD(log2n, kFFTRadix2);
+            if (setup) {
+                return;
+            }
+        }
+#endif
         rev.resize(n);
         for (int i = 0; i < n; ++i) {
             int r = 0;
@@ -103,7 +225,25 @@ struct fft_plan {
         }
     }
 
-    void run(std::complex<double> * x) const {
+#ifdef T2_USE_ACCELERATE
+    void power_vdsp(const float * frame, const double * win, float * power) {
+        // Window directly into vDSP's split even/odd input.
+        DSPDoubleSplitComplex z = { packed.data(), packed.data() + n / 2 };
+        for (int k = 0; k < n / 2; ++k) {
+            z.realp[k] = frame[2 * k]     * win[2 * k];
+            z.imagp[k] = frame[2 * k + 1] * win[2 * k + 1];
+        }
+        vDSP_fft_zripD(setup, &z, 1, log2n, kFFTDirection_Forward);
+        // vDSP doubles the forward real FFT and packs Nyquist alongside DC.
+        power[0]     = bin_power(0.5 * z.realp[0], 0.0);
+        power[n / 2] = bin_power(0.5 * z.imagp[0], 0.0);
+        for (int k = 1; k < n / 2; ++k) {
+            power[k] = bin_power(0.5 * z.realp[k], 0.5 * z.imagp[k]);
+        }
+    }
+#endif
+
+    void run_radix2(std::complex<double> * x) {
         for (int i = 0; i < n; ++i) {
             if (i < rev[i]) {
                 std::swap(x[i], x[rev[i]]);
@@ -148,15 +288,21 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
     }
 
     // dither + pre-emphasis, in float32 exactly as transformers does
-    std::vector<float> x(pcm, pcm + n_samples);
+    const float * x = pcm;
+    std::vector<float> dithered;
     if (dither && cfg.dither > 0.0f) {
-        std::vector<float> noise((size_t) n_samples);
-        t2_torch_randn((uint64_t) n_samples, n_samples, noise.data());
+        dithered.resize((size_t) n_samples);
+        t2_torch_randn((uint64_t) n_samples, n_samples, dithered.data(), n_threads);
         for (int64_t i = 0; i < n_samples; ++i) {
-            x[i] += cfg.dither * noise[i];
+            dithered[i] = pcm[i] + cfg.dither * dithered[i];
         }
+        x = dithered.data();
     }
-    std::vector<float> y((size_t) n_samples);
+    // Pad after pre-emphasis so each centered frame is a contiguous span,
+    // including the frames that extend past either end of the signal.
+    const int pad = n_fft / 2;
+    std::vector<float> padded((size_t) n_samples + 2 * pad, 0.0f);
+    float * y = padded.data() + pad;
     y[0] = x[0];
     for (int64_t i = 1; i < n_samples; ++i) {
         y[i] = x[i] - cfg.preemphasis * x[i - 1];
@@ -188,18 +334,23 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
 
     auto worker = [&](int64_t f0, int64_t f1) {
         fft_plan plan(is_pow2(n_fft) ? n_fft : 2);
-        std::vector<std::complex<double>> buf(n_fft);
+        std::vector<std::complex<double>> buf;
         std::vector<float> power(n_freq);
-        for (int64_t f = f0; f < f1; ++f) {
-            // center=True: frame f starts at f*hop - n_fft/2 in the signal (zero padded)
-            const int64_t start = f * hop - n_fft / 2;
+        auto compute_power = [&](const float * frame) {
+#ifdef T2_USE_ACCELERATE
+            if (plan.setup) {
+                plan.power_vdsp(frame, win.data(), power.data());
+                return;
+            }
+#endif
+            if (buf.empty()) {
+                buf.resize(n_fft);
+            }
             for (int k = 0; k < n_fft; ++k) {
-                const int64_t i = start + k;
-                const double  v = (i >= 0 && i < n_samples) ? (double) y[i] : 0.0;
-                buf[k] = { v * win[k], 0.0 };
+                buf[k] = { frame[k] * win[k], 0.0 };
             }
             if (is_pow2(n_fft)) {
-                plan.run(buf.data());
+                plan.run_radix2(buf.data());
             } else {
                 std::vector<std::complex<double>> tmp(n_freq);
                 for (int m = 0; m < n_freq; ++m) {
@@ -213,12 +364,11 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
                 std::copy(tmp.begin(), tmp.end(), buf.begin());
             }
             for (int m = 0; m < n_freq; ++m) {
-                // torch: sqrt(re^2 + im^2)^2 in float32
-                const float re  = (float) buf[m].real();
-                const float im  = (float) buf[m].imag();
-                const float mag = std::sqrt(re * re + im * im);
-                power[m] = mag * mag;
+                power[m] = bin_power(buf[m].real(), buf[m].imag());
             }
+        };
+        for (int64_t f = f0; f < f1; ++f) {
+            compute_power(padded.data() + f * hop);
             float * o = out.data() + f * n_mels;
             for (int b = 0; b < n_mels; ++b) {
                 const float * fb  = mel_filters + (size_t) b * n_freq;
@@ -235,8 +385,19 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
     if (n_threads == 1) {
         worker(0, n_frames);
     } else {
-        std::vector<std::thread> th;
         const int64_t per = (n_frames + n_threads - 1) / n_threads;
+#ifdef T2_USE_ACCELERATE
+        // Reuse the dispatch pool across chunks. Each job owns its FFT
+        // plan and writes a disjoint frame range before normalization.
+        auto batch = [&](size_t i) {
+            const int64_t f0 = (int64_t) i * per;
+            worker(f0, std::min(n_frames, f0 + per));
+        };
+        dispatch_apply_f((size_t) n_threads, DISPATCH_APPLY_AUTO, &batch, [](void * ctx, size_t i) {
+            (*static_cast<decltype(batch) *>(ctx))(i);
+        });
+#else
+        std::vector<std::thread> th;
         for (int t = 0; t < n_threads; ++t) {
             const int64_t f0 = t * per;
             const int64_t f1 = std::min(n_frames, f0 + per);
@@ -247,24 +408,37 @@ int t2_compute_features(const t2_mel_config & cfg, const float * mel_filters, co
         for (auto & t : th) {
             t.join();
         }
+#endif
     }
 
-    // per-feature normalization over time: (x - mean) / (std_unbiased + eps)
+    // Walk contiguous mel bands together so the compiler can vectorize across
+    // bands without reordering the frame reductions for any one band.
+    std::vector<double> sum(n_mels, 0.0);
+    std::vector<float> mean(n_mels), den(n_mels);
+    for (int64_t f = 0; f < n_frames; ++f) {
+        const float * row = out.data() + f * n_mels;
+        for (int b = 0; b < n_mels; ++b) {
+            sum[b] += row[b];
+        }
+    }
     for (int b = 0; b < n_mels; ++b) {
-        double sum = 0.0;
-        for (int64_t f = 0; f < n_frames; ++f) {
-            sum += out[f * n_mels + b];
+        mean[b] = (float) (sum[b] / n_frames);
+        sum[b] = 0.0;
+    }
+    for (int64_t f = 0; f < n_frames; ++f) {
+        const float * row = out.data() + f * n_mels;
+        for (int b = 0; b < n_mels; ++b) {
+            const double d = row[b] - mean[b]; // float subtraction before widening
+            sum[b] += d * d;
         }
-        const float mean = (float) (sum / (double) n_frames);
-        double var = 0.0;
-        for (int64_t f = 0; f < n_frames; ++f) {
-            const double d = (double) (out[f * n_mels + b] - mean);
-            var += d * d;
-        }
-        const float std_ = std::sqrt((float) (var / (double) (n_frames - 1)));
-        const float den  = std_ + cfg.norm_eps;
-        for (int64_t f = 0; f < n_frames; ++f) {
-            out[f * n_mels + b] = (out[f * n_mels + b] - mean) / den;
+    }
+    for (int b = 0; b < n_mels; ++b) {
+        den[b] = std::sqrt((float) (sum[b] / (n_frames - 1))) + cfg.norm_eps;
+    }
+    for (int64_t f = 0; f < n_frames; ++f) {
+        float * row = out.data() + f * n_mels;
+        for (int b = 0; b < n_mels; ++b) {
+            row[b] = (row[b] - mean[b]) / den[b];
         }
     }
     return (int) n_frames;

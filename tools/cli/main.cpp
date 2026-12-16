@@ -8,8 +8,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
+
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+#include <dispatch/dispatch.h>
+#include <sys/stat.h>
+#endif
 
 struct cli_params {
     std::string              model;
@@ -335,6 +342,66 @@ static bool write_file(const std::string & path, const std::string & content) {
     return true;
 }
 
+struct cli_audio {
+    std::unique_ptr<float, decltype(&t2_free_audio)> pcm{nullptr, t2_free_audio};
+    int n = 0;
+
+    void load(const std::string & path) {
+        float * samples = nullptr;
+        if (t2_load_audio_file(path.c_str(), &samples, &n) == 0) {
+            pcm.reset(samples);
+        }
+    }
+};
+
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+static bool regular_file(const std::string & path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+// At most one file is in flight. Its path lives in the immutable argument
+// list and the worker never touches the model or the current audio buffer.
+class audio_prefetch {
+    dispatch_group_t group = nullptr;
+    const std::string * path = nullptr;
+    cli_audio next;
+
+public:
+    audio_prefetch() = default;
+    audio_prefetch(const audio_prefetch &) = delete;
+    audio_prefetch & operator=(const audio_prefetch &) = delete;
+
+    ~audio_prefetch() {
+        if (group) {
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            dispatch_release(group);
+        }
+    }
+
+    void start(const std::string & file) {
+        if (!regular_file(file)) return;
+        if (!group) group = dispatch_group_create();
+        path = &file;
+        dispatch_group_async_f(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), this, [](void * arg) {
+            auto * job = static_cast<audio_prefetch *>(arg);
+            job->next.load(*job->path);
+        });
+    }
+
+    cli_audio take(const std::string & file) {
+        if (path) {
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            path = nullptr;
+            return std::move(next);
+        }
+        cli_audio audio;
+        audio.load(file);
+        return audio;
+    }
+};
+#endif
+
 int main(int argc, char ** argv) {
     cli_params p;
     if (!parse_args(argc, argv, p)) {
@@ -354,6 +421,13 @@ int main(int argc, char ** argv) {
     cp.n_threads  = p.n_threads;
     cp.flash_attn = p.flash_attn;
     cp.n_batch    = p.n_batch;
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+    audio_prefetch input;
+    if (cp.use_gpu && regular_file(p.model)) input.start(p.files.front());
+    // A later input may be an output of the current file. Preserve the
+    // original ordering whenever the CLI can write files.
+    const bool lookahead = cp.use_gpu && !p.out_txt && !p.out_json && !p.out_srt && !p.out_vtt;
+#endif
     t2_context * ctx = t2_init_from_file(p.model.c_str(), cp);
     if (!ctx) {
         fprintf(stderr, "error: failed to load %s\n", p.model.c_str());
@@ -397,14 +471,21 @@ int main(int argc, char ** argv) {
     }
 
     int rc = 0;
-    for (const auto & file : p.files) {
-        float * pcm = nullptr;
-        int     n   = 0;
-        if (t2_load_audio_file(file.c_str(), &pcm, &n) != 0) {
+    for (size_t i = 0; i < p.files.size(); ++i) {
+        const auto & file = p.files[i];
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+        cli_audio audio = input.take(file);
+        if (lookahead && i + 1 < p.files.size()) input.start(p.files[i + 1]);
+#else
+        cli_audio audio;
+        audio.load(file);
+#endif
+        if (!audio.pcm) {
             fprintf(stderr, "error: failed to read %s\n", file.c_str());
             rc = 1;
             continue;
         }
+        const int n = audio.n;
         if (!p.no_prints) {
             fprintf(stderr, "\n%s: %.2f s of audio, language %s, %s mode\n", file.c_str(), n / (double) T2_SAMPLE_RATE,
                     p.language.c_str(), p.clean ? "clean" : "verbatim");
@@ -414,10 +495,10 @@ int main(int argc, char ** argv) {
             t2_vad_params vp = t2_vad_default_params();
             vp.threshold     = p.vad_threshold;
             const auto    tv = std::chrono::steady_clock::now();
-            const int     nc = t2_silero_chunks(vad, pcm, n, vp, &vad_bounds);
+            const int     nc = t2_silero_chunks(vad, audio.pcm.get(), n, vp, &vad_bounds);
             if (nc < 0) {
                 fprintf(stderr, "error: VAD failed on %s\n", file.c_str());
-                t2_free_audio(pcm);
+                audio.pcm.reset();
                 rc = 1;
                 continue;
             }
@@ -431,7 +512,7 @@ int main(int argc, char ** argv) {
             }
             if (p.vad_only) {
                 double * reg = nullptr;
-                const int nr = t2_silero_regions(vad, pcm, n, vp, &reg);
+                const int nr = t2_silero_regions(vad, audio.pcm.get(), n, vp, &reg);
                 for (int i = 0; i < nr; ++i) {
                     printf("region %.3f %.3f\n", reg[2 * i], reg[2 * i + 1]);
                 }
@@ -440,25 +521,25 @@ int main(int argc, char ** argv) {
                 }
                 t2_vad_free(reg);
                 t2_vad_free(vad_bounds);
-                t2_free_audio(pcm);
+                audio.pcm.reset();
                 continue;
             }
             if (nc == 0) {
                 printf("\n");
                 t2_vad_free(vad_bounds);
-                t2_free_audio(pcm);
+                audio.pcm.reset();
                 continue;
             }
             fp.chunk_bounds   = vad_bounds;
             fp.n_chunk_bounds = nc;
         }
-        const int res = p.align ? t2_align(ctx, fp, pcm, n, p.align_text.c_str()) : t2_full(ctx, fp, pcm, n);
+        const int res = p.align ? t2_align(ctx, fp, audio.pcm.get(), n, p.align_text.c_str()) : t2_full(ctx, fp, audio.pcm.get(), n);
         if (vad) {
             t2_vad_free(vad_bounds);
             fp.chunk_bounds   = nullptr;
             fp.n_chunk_bounds = 0;
         }
-        t2_free_audio(pcm);
+        audio.pcm.reset();
         if (res != 0) {
             fprintf(stderr, "error: transcription of %s failed (%d)\n", file.c_str(), res);
             rc = 1;
