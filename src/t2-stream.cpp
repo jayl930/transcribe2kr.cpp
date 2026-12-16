@@ -76,6 +76,7 @@ struct t2_stream {
 
     std::vector<float> feats;
     t2_encoder_out     enc;
+    int                reserved_frames = 0;
 
     double t_start() const { return (double) buf_start / sr; }
     double t_end() const { return (double) (buf_start + (int64_t) buf.size()) / sr; }
@@ -148,7 +149,9 @@ static bool transcribe_buffer(t2_stream * st, const std::vector<int32_t> & prefi
     if (n_frames == 0) {
         return true;
     }
-    if (!t2_encode(ctx->rt, model, st->feats.data(), n_frames, align_out, 0, 1, st->enc)) {
+    if (!t2_prepare_kv(ctx->rt, model, 1) ||
+        !t2_reserve_stream_encoder(ctx->rt, model, n_frames, align_out, st->reserved_frames) ||
+        !t2_encode(ctx->rt, model, st->feats.data(), n_frames, align_out, 0, 1, st->enc)) {
         return false;
     }
     std::vector<int32_t> pp = st->prompt;
@@ -175,7 +178,9 @@ static bool transcribe_buffer(t2_stream * st, const std::vector<int32_t> & prefi
     std::vector<t2_timed_word> timed;
     std::vector<std::string>   unaligned;
     std::string                err;
-    t2_align_chunk(ap, targets, st->enc.ctc_logits.data(), st->enc.n_enc, hp.n_ctc_vocab, ctx->vocab.blank_id,
+    t2_align_classes classes;
+    classes.init(targets, ctx->vocab.blank_id);
+    t2_align_chunk(ap, targets, classes, st->enc.ctc_logits.data(), st->enc.n_enc, st->enc.n_ctc,
                    align_out == T2_ALIGN_OUT_BOUNDARY ? st->enc.bnd_logits.data() : nullptr, st->enc.n_mel, timed,
                    unaligned, err);
     ctx->rt.t_align_us += t2_time_us() - t_al;

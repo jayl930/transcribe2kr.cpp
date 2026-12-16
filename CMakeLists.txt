@@ -62,6 +62,14 @@ if (APPLE)
     target_link_libraries(transcribe2 PRIVATE "-framework Accelerate") # (transcribe2kr) token log-probs, Silero VAD
 endif()
 
+if (APPLE AND GGML_ACCELERATE)
+    find_library(ACCELERATE_FRAMEWORK Accelerate)
+    if (ACCELERATE_FRAMEWORK)
+        target_compile_definitions(transcribe2 PRIVATE T2_USE_ACCELERATE)
+        target_link_libraries(transcribe2 PRIVATE ${ACCELERATE_FRAMEWORK})
+    endif()
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(transcribe2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(transcribe2 PRIVATE T2_BUILD PUBLIC T2_SHARED)
