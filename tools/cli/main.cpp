@@ -29,6 +29,7 @@ struct cli_params {
     int                      gpu_device = 0;
     bool                     flash_attn = true;
     int                      n_batch    = 0;
+    std::string              coreml_encoder; // (transcribe2kr)
     bool                     dither     = true;
     int                      max_length = 0;
     int                      beam_size  = 1;
@@ -98,6 +99,7 @@ static void usage(const char * argv0) {
             "  --hotword WORD           favour this word or name while decoding (repeatable)\n"
             "  --hotword-bias X         log-prob reward for a whole hotword (8.0)\n"
             "  --chunks FILE            transcribe only these chunks: lines \"t0 t1\" in seconds\n"
+            "  --coreml-encoder DIR     run the encoder on the Apple Neural Engine (scripts/convert-coreml-encoder.py)\n"
             "  --vad-model FILE         Silero VAD weights: transcribe only the speech it finds\n"
             "  --vad-threshold X        Silero speech threshold (0.3)\n"
             "  --vad-only               print the Silero speech regions and chunks, do not transcribe\n"
@@ -202,6 +204,8 @@ static bool parse_args(int argc, char ** argv, cli_params & p) {
             p.hotwords.push_back(next("--hotword"));
         } else if (a == "--hotword-bias") {
             p.hotword_bias = (float) atof(next("--hotword-bias"));
+        } else if (a == "--coreml-encoder") {
+            p.coreml_encoder = next("--coreml-encoder");
         } else if (a == "--vad-model") {
             p.vad_model = next("--vad-model");
         } else if (a == "--vad-threshold") {
@@ -421,6 +425,7 @@ int main(int argc, char ** argv) {
     cp.n_threads  = p.n_threads;
     cp.flash_attn = p.flash_attn;
     cp.n_batch    = p.n_batch;
+    cp.coreml_encoder = p.coreml_encoder.empty() ? nullptr : p.coreml_encoder.c_str();
 #if defined(__APPLE__) && defined(GGML_USE_METAL)
     audio_prefetch input;
     if (cp.use_gpu && regular_file(p.model)) input.start(p.files.front());

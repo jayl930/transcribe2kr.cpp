@@ -12,10 +12,17 @@ if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+if (APPLE)
+    set(T2_COREML_DEFAULT ON)
+else()
+    set(T2_COREML_DEFAULT OFF)
+endif()
+
 option(BUILD_SHARED_LIBS "build shared libraries" OFF)
 option(T2_BUILD_TOOLS "transcribe2: build the command line tools" ON)
 option(T2_BUILD_TESTS "transcribe2: build the tests"              ON)
 option(T2_ALL_WARNINGS "transcribe2: enable compiler warnings"    ON)
+option(T2_COREML       "transcribe2: encoder on the Apple Neural Engine (Core ML)" ${T2_COREML_DEFAULT})
 option(T2_MINIAUDIO    "transcribe2: microphone capture in transcribe2-stream (miniaudio)" ON)
 
 # ---------------------------------------------------------------------------
@@ -68,6 +75,14 @@ if (APPLE AND GGML_ACCELERATE)
         target_compile_definitions(transcribe2 PRIVATE T2_USE_ACCELERATE)
         target_link_libraries(transcribe2 PRIVATE ${ACCELERATE_FRAMEWORK})
     endif()
+endif()
+
+if (T2_COREML) # (transcribe2kr)
+    # Compiled as C++, where clang goes by the extension. Enabling OBJCXX would claim ggml's .m files.
+    target_sources(transcribe2 PRIVATE src/t2-coreml.mm)
+    set_source_files_properties(src/t2-coreml.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wall;-Wextra;-Wno-unused-parameter")
+    target_compile_definitions(transcribe2 PUBLIC T2_COREML)
+    target_link_libraries(transcribe2 PRIVATE "-framework CoreML" "-framework Foundation")
 endif()
 
 if (BUILD_SHARED_LIBS)

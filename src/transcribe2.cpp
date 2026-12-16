@@ -37,6 +37,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <string>
@@ -58,6 +59,7 @@ struct t2_context_params t2_context_default_params(void) {
     p.n_threads  = 0;
     p.flash_attn = true;
     p.n_batch    = 0;
+    p.coreml_encoder = nullptr;
     return p;
 }
 
@@ -100,9 +102,24 @@ struct t2_context * t2_init_from_file(const char * path_model, struct t2_context
     const int64_t t_start = t2_time_us();
     auto * ctx = new t2_context;
     ctx->cparams = params;
-    if (!t2_backend_init(ctx->rt, params) ||
-        !t2_model_load(path_model, ctx->model, ctx->vocab, t2_weights_buft(ctx->rt)) ||
+    ctx->cparams.coreml_encoder = nullptr; // the caller's string
+    auto & rt = ctx->rt;
+    if (params.coreml_encoder && params.coreml_encoder[0]) {
+        rt.coreml.reset(t2_coreml_load(params.coreml_encoder));
+    }
+    if (!t2_backend_init(rt, params) ||
+        !t2_model_load(path_model, ctx->model, ctx->vocab, t2_weights_buft(rt), rt.coreml != nullptr) ||
         !t2_runtime_alloc(ctx->rt, ctx->model, params.n_batch > 0 ? params.n_batch : 8)) {
+        t2_free(ctx);
+        return nullptr;
+    }
+    if (rt.coreml && !t2_coreml_matches(rt.coreml.get(), ctx->model.hp)) {
+        T2_LOG_WARN("%s: %s is not for this model, using the ggml encoder\n", __func__, params.coreml_encoder);
+        rt.coreml.reset();
+    }
+    // Without Core ML the encoder is needed right away, otherwise only if a chunk falls back to it.
+    rt.map_encoder = [ctx] { return t2_model_map_encoder(ctx->model, t2_weights_buft(ctx->rt)); };
+    if (!rt.coreml && !rt.map_encoder()) {
         t2_free(ctx);
         return nullptr;
     }
@@ -1264,9 +1281,26 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
             }
         }
 
-        // Encode in order. The previous encoder may have already prepared
-        // this chunk in the same feature buffer while the GPU was busy.
-        for (int b = 0; !batch_enc && b < n_group; ++b) {
+        // (transcribe2kr) Chunks of one Neural Engine window follow each other, also from one group to the next.
+        std::vector<int> order(n_group);
+        std::iota(order.begin(), order.end(), 0);
+        if (!forced && t2_coreml_usable(ctx->rt.coreml.get())) {
+            std::vector<int> window(n_group);
+            for (int b = 0; b < n_group; ++b) {
+                const auto & ch = chunks[g0 + b];
+                const int n_mel = (int) ((ch.end - ch.start) / hp.mel.hop_length) + 1;
+                window[b] = t2_coreml_window(ctx->rt.coreml.get(), t2_encoder_frames(model, n_mel));
+            }
+            const bool ascending = g0 / n_batch % 2 == 0;
+            std::stable_sort(order.begin(), order.end(), [&](int x, int y) {
+                return ascending ? window[x] < window[y] : window[x] > window[y];
+            });
+        }
+
+        // The previous encoder may have already prepared this chunk in
+        // the same feature buffer while the GPU was busy.
+        for (int i = 0; !batch_enc && i < n_group; ++i) {
+            const int b = order[i];
             if (n_frames[b] < 0) {
                 prepare_mel(b);
             }
@@ -1277,7 +1311,9 @@ static int run(t2_context * ctx, const t2_full_params & params, const float * sa
                 continue;
             }
             auto prepare_next = [&]() {
-                if (b + 1 < n_group || (forced && g0 + b + 1 < n_chunks)) {
+                if (i + 1 < n_group) {
+                    prepare_mel(order[i + 1]);
+                } else if (forced && g0 + b + 1 < n_chunks) {
                     prepare_mel(b + 1);
                 }
             };
