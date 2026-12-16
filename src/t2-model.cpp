@@ -1430,8 +1430,10 @@ int t2_encoder_frames(const t2_model & model, int n_mel) {
     return n;
 }
 
+static const char * taps_dir();
+
 bool t2_can_batch_encode(const t2_runtime & rt, const t2_model & model, int align_outputs) {
-    return uses_metal(rt) && rt.fa_enc && !t2_dump_dir() &&
+    return uses_metal(rt) && rt.fa_enc && !t2_dump_dir() && !taps_dir() &&
            (align_outputs == T2_ALIGN_OUT_NONE || can_select_ctc(rt, model, align_outputs));
 }
 
@@ -1528,6 +1530,113 @@ bool t2_encode_batch(t2_runtime & rt, const t2_model & model, const std::vector<
     return true;
 }
 
+// (transcribe2kr) Residuals [n_enc][n_enc_state] of one chunk computed outside ggml.
+struct enc_taps {
+    std::vector<float> last, ts, bnd; // after the last block, hp.ts_layer and hp.bnd_layer
+};
+
+// (transcribe2kr) t2_encode for a chunk whose conformer blocks already ran elsewhere.
+static bool encode_tail(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, enc_taps & taps,
+                        int align_outputs, int slot, int n_slots, t2_encoder_out & out,
+                        const std::vector<int32_t> * ctc_ids, bool defer_ctc) {
+    const auto & hp    = model.hp;
+    const int    n_enc = t2_encoder_frames(model, n_frames);
+    if (slot >= 0 && n_enc > rt.n_audio_ctx) {
+        T2_LOG_ERROR("%s: %d encoder frames exceed the capacity of %d\n", __func__, n_enc, rt.n_audio_ctx);
+        return false;
+    }
+    const bool select_ctc = can_select_ctc(rt, model, align_outputs);
+    const bool defer      = select_ctc && slot >= 0 && defer_ctc;
+    const int  n_ctc_rows = select_ctc && slot < 0 && ctc_ids && ctc_ids->size() < (size_t) hp.n_ctc_vocab
+                                ? (int) ctc_ids->size() : 0;
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+        ggml_init({ rt.graph_meta.size(), rt.graph_meta.data(), true }), ggml_free);
+    enc_graph g;
+    g.gf    = ggml_new_graph_custom(ctx.get(), T2_MAX_NODES, false);
+    g.n_enc = n_enc;
+    g.chunks.assign(1, {});
+    g.chunks[0].n_mel = n_frames;
+    g.chunks[0].slot  = slot;
+    g.chunks[0].n_enc = n_enc;
+    auto input = [&](int width, int rows) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, rows);
+        ggml_set_input(t);
+        return t;
+    };
+    ggml_tensor * x     = input(hp.n_enc_state, n_enc);
+    ggml_tensor * h_ts  = align_outputs != T2_ALIGN_OUT_NONE && !defer ? input(hp.n_enc_state, n_enc) : nullptr;
+    ggml_tensor * h_bnd = align_outputs == T2_ALIGN_OUT_BOUNDARY ? input(hp.n_enc_state, n_enc) : nullptr;
+    g.mel = g.chunks[0].mel = h_bnd ? input(hp.n_mels, n_frames) : nullptr;
+    if (!build_encoder_tail(ctx.get(), rt, model, x, h_ts, h_bnd, align_outputs, n_slots, false, n_ctc_rows, false, g)) {
+        return false;
+    }
+    if (ggml_graph_n_nodes(g.gf) > 0) {
+        if (!alloc_encoder_graph(rt, model, g, ctc_ids)) {
+            return false;
+        }
+        auto set = [](ggml_tensor * t, const float * data) {
+            if (t && t->buffer) {
+                ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+            }
+        };
+        set(x, taps.last.data());
+        set(h_ts, taps.ts.data());
+        set(h_bnd, taps.bnd.data());
+        set(g.mel, mel);
+        if (ggml_backend_sched_graph_compute(rt.sched, g.gf) != GGML_STATUS_SUCCESS) {
+            T2_LOG_ERROR("%s: graph compute failed\n", __func__);
+            return false;
+        }
+    }
+
+    for (int s = slot; slot >= 0 && s < slot + n_slots; ++s) {
+        rt.n_enc[s] = n_enc;
+    }
+    out.n_enc = n_enc;
+    out.n_mel = n_frames;
+    out.n_ctc = g.ctc ? (int) g.ctc->ne[0] : 0;
+    out.ctc_hidden.clear();
+    if (defer) {
+        out.ctc_hidden.swap(taps.ts);
+    }
+    read_tensor(g.ctc, out.ctc_logits);
+    read_tensor(g.bnd, out.bnd_logits);
+    return true;
+}
+
+// (transcribe2kr) Debug hook: T2_TAPS_DIR holds residuals computed elsewhere, to test another encoder with the
+// real decoder. Chunks are named by a hash of their features. A chunk without residuals gets its features
+// written to <hash>.mel instead and is encoded as usual. Raw float32 files: <hash>.mel [n_frames][n_mels],
+// <hash>.last, .ts and .bnd [n_enc][n_enc_state].
+static const char * taps_dir() {
+    static const char * dir = std::getenv("T2_TAPS_DIR");
+    return dir;
+}
+
+static bool read_taps(const t2_model & model, const float * mel, int n_frames, enc_taps & taps) {
+    const size_t n_mel  = (size_t) n_frames * model.hp.n_mels;
+    uint64_t     hash   = 14695981039346656037ull; // FNV-1a
+    const auto * bytes  = reinterpret_cast<const uint8_t *>(mel);
+    for (size_t i = 0; i < n_mel * sizeof(float); ++i) {
+        hash = (hash ^ bytes[i]) * 1099511628211ull;
+    }
+    const std::string base = t2_format("%s/%016llx", taps_dir(), (unsigned long long) hash);
+    auto read = [&](const char * ext, std::vector<float> & v) {
+        std::unique_ptr<FILE, decltype(&fclose)> f(ggml_fopen((base + ext).c_str(), "rb"), fclose);
+        v.resize((size_t) t2_encoder_frames(model, n_frames) * model.hp.n_enc_state);
+        return f && fread(v.data(), sizeof(float), v.size(), f.get()) == v.size() && fgetc(f.get()) == EOF;
+    };
+    if (read(".last", taps.last) && read(".ts", taps.ts) && read(".bnd", taps.bnd)) {
+        return true;
+    }
+    std::unique_ptr<FILE, decltype(&fclose)> f(ggml_fopen((base + ".mel").c_str(), "wb"), fclose);
+    if (!f || fwrite(mel, sizeof(float), n_mel, f.get()) != n_mel) {
+        T2_LOG_WARN("%s: cannot write %s.mel\n", __func__, base.c_str());
+    }
+    return false;
+}
+
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs, int slot,
                int n_slots, t2_encoder_out & out, const std::function<void()> & prepare_next,
                const std::vector<int32_t> * ctc_ids, bool defer_ctc) {
@@ -1537,6 +1646,13 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
     if (slot >= 0 && slot + n_slots > (int) rt.n_enc.size()) {
         T2_LOG_ERROR("%s: slots %d..%d out of range\n", __func__, slot, slot + n_slots - 1);
         return false;
+    }
+
+    if (enc_taps taps; taps_dir() && read_taps(model, mel, n_frames, taps)) {
+        const bool ok = encode_tail(rt, model, mel, n_frames, taps, align_outputs, slot, n_slots, out, ctc_ids, defer_ctc);
+        rt.t_encode_us += t2_time_us() - t_start;
+        rt.n_encode++;
+        return ok;
     }
 
     ggml_init_params ip  = { rt.graph_meta.size(), rt.graph_meta.data(), true };
