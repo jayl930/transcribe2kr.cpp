@@ -1038,6 +1038,105 @@ static ggml_tensor * build_boundary(ggml_context * ctx, const t2_model & model, 
     return linear(ctx, h, model.aout_w, model.aout_b); // [2, T_mel]
 }
 
+// The rest of the encoder after the conformer blocks: the final norm, the cross-attention K/V of every
+// decoder layer and the alignment heads. x, h_ts and h_bnd are the raw residuals [D, T * B] after the last
+// block, hp.ts_layer and hp.bnd_layer.
+static bool build_encoder_tail(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, ggml_tensor * x,
+                               ggml_tensor * h_ts, ggml_tensor * h_bnd, int align_outputs, int n_slots, bool dump,
+                               int n_ctc_rows, bool defer_ctc, enc_graph & g) {
+    const auto & hp = model.hp;
+    const int    B  = (int) g.chunks.size();
+    const int    T  = g.n_enc;
+    const int    N  = T * B;
+    const size_t es = sizeof(float);
+
+    x = rms_norm(ctx, x, model.enc_out_norm, hp.enc_eps);
+    if (dump) {
+        g.dumps.push_back({ "enc_out", x });
+    }
+    // frames [b*T, b*T + n_enc) of a [*, N] tensor
+    auto frames = [&](ggml_tensor * t, int b) {
+        return B == 1 ? t : ggml_view_2d(ctx, t, t->ne[0], g.chunks[b].n_enc, t->nb[1], (size_t) b * T * t->nb[1]);
+    };
+
+    // projection to the decoder width, then the cross-attention K/V of every decoder layer into each chunk's slots
+    bool any_slot = false;
+    for (const auto & c : g.chunks) {
+        any_slot = any_slot || c.slot >= 0;
+    }
+    if (any_slot) {
+        ggml_tensor * e = ggml_mul_mat(ctx, model.proj_w, x); // [D_dec, N]
+        if (dump) {
+            g.dumps.push_back({ "enc_proj", e });
+        }
+        const int dhd = hp.dec_head_dim;
+        const int dH  = hp.n_dec_head;
+        const int nc  = dhd * dH;
+        for (int il = 0; il < hp.n_dec_layer; ++il) {
+            const auto &  L   = model.dec[il];
+            ggml_tensor * kv  = ggml_mul_mat(ctx, L.ckv_w, e); // [2*hd*H, N]
+            ggml_tensor * k   = ggml_view_3d(ctx, kv, dhd, dH, N, dhd * es, kv->nb[1], 0);
+            k = ggml_reshape_2d(ctx, rms_norm(ctx, k, L.ck_norm, hp.dec_eps), nc, N);
+            ggml_tensor * v   = ggml_view_2d(ctx, kv, nc, N, kv->nb[1], (size_t) nc * es);
+
+            ggml_tensor * ck = rt.cross_k[il];
+            ggml_tensor * cv = rt.cross_v[il];
+            for (int b = 0; b < B; ++b) {
+                const int slot  = g.chunks[b].slot;
+                const int n_enc = g.chunks[b].n_enc;
+                if (slot < 0) {
+                    continue;
+                }
+                ggml_tensor * kb = frames(k, b);
+                ggml_tensor * vb = frames(v, b);
+                // the same K/V into every slot of [slot, slot + n_slots) (the beams of one chunk)
+                for (int s = slot; s < slot + n_slots; ++s) {
+                    ggml_build_forward_expand(g.gf, ggml_cpy(ctx, kb, ggml_view_2d(ctx, ck, nc, n_enc, ck->nb[1], s * ck->nb[2])));
+                    if (rt.fa_dec) {
+                        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, vb, ggml_view_2d(ctx, cv, nc, n_enc, cv->nb[1], s * cv->nb[2])));
+                    } else {
+                        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_transpose(ctx, vb),
+                                                                 ggml_view_2d(ctx, cv, n_enc, nc, cv->nb[1], s * cv->nb[2])));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- alignment heads ----
+    if (align_outputs != T2_ALIGN_OUT_NONE && h_ts) {
+        if (defer_ctc) {
+            g.ctc_hidden = h_ts;
+            ggml_set_output(g.ctc_hidden);
+        } else if (B == 1) {
+            build_ctc(ctx, model, h_ts, n_ctc_rows, g);
+        } else {
+            T2_LOG_ERROR("%s: batched chunks need a deferred CTC projection\n", __func__);
+            return false;
+        }
+    }
+    if (align_outputs == T2_ALIGN_OUT_BOUNDARY && h_bnd) {
+        for (int b = 0; b < B; ++b) {
+            auto & c = g.chunks[b];
+            c.bnd = build_boundary(ctx, model, frames(h_bnd, b), c.mel, c.n_enc, c.n_mel);
+            if (B == 1) {
+                ggml_set_name(c.bnd, "boundary_logits");
+            } else {
+                ggml_format_name(c.bnd, "boundary_logits_%d", b);
+            }
+            ggml_set_output(c.bnd);
+            ggml_build_forward_expand(g.gf, c.bnd);
+        }
+        g.bnd = g.chunks[0].bnd;
+    }
+
+    for (auto & d : g.dumps) {
+        ggml_set_output(d.second);
+        ggml_build_forward_expand(g.gf, d.second);
+    }
+    return true;
+}
+
 // Encoder graph for g.chunks (n_mel and slot filled in). A single chunk keeps
 // its own shapes. Several chunks are padded to the longest one: padded keys
 // are masked out of attention and padded frames are zeroed before the
@@ -1195,91 +1294,7 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
             g.dumps.push_back({ t2_format("enc_blk_%02d", il), x });
         }
     }
-    x = rms_norm(ctx, x, model.enc_out_norm, eps);
-    if (dump) {
-        g.dumps.push_back({ "enc_out", x });
-    }
-    // frames [b*T, b*T + n_enc) of a [*, N] tensor
-    auto frames = [&](ggml_tensor * t, int b) {
-        return B == 1 ? t : ggml_view_2d(ctx, t, t->ne[0], g.chunks[b].n_enc, t->nb[1], (size_t) b * T * t->nb[1]);
-    };
-
-    // projection to the decoder width, then the cross-attention K/V of every decoder layer into each chunk's slots
-    bool any_slot = false;
-    for (const auto & c : g.chunks) {
-        any_slot = any_slot || c.slot >= 0;
-    }
-    if (any_slot) {
-        ggml_tensor * e = ggml_mul_mat(ctx, model.proj_w, x); // [D_dec, N]
-        if (dump) {
-            g.dumps.push_back({ "enc_proj", e });
-        }
-        const int dhd = hp.dec_head_dim;
-        const int dH  = hp.n_dec_head;
-        const int nc  = dhd * dH;
-        for (int il = 0; il < hp.n_dec_layer; ++il) {
-            const auto &  L   = model.dec[il];
-            ggml_tensor * kv  = ggml_mul_mat(ctx, L.ckv_w, e); // [2*hd*H, N]
-            ggml_tensor * k   = ggml_view_3d(ctx, kv, dhd, dH, N, dhd * es, kv->nb[1], 0);
-            k = ggml_reshape_2d(ctx, rms_norm(ctx, k, L.ck_norm, hp.dec_eps), nc, N);
-            ggml_tensor * v   = ggml_view_2d(ctx, kv, nc, N, kv->nb[1], (size_t) nc * es);
-
-            ggml_tensor * ck = rt.cross_k[il];
-            ggml_tensor * cv = rt.cross_v[il];
-            for (int b = 0; b < B; ++b) {
-                const int slot  = g.chunks[b].slot;
-                const int n_enc = g.chunks[b].n_enc;
-                if (slot < 0) {
-                    continue;
-                }
-                ggml_tensor * kb = frames(k, b);
-                ggml_tensor * vb = frames(v, b);
-                // the same K/V into every slot of [slot, slot + n_slots) (the beams of one chunk)
-                for (int s = slot; s < slot + n_slots; ++s) {
-                    ggml_build_forward_expand(g.gf, ggml_cpy(ctx, kb, ggml_view_2d(ctx, ck, nc, n_enc, ck->nb[1], s * ck->nb[2])));
-                    if (rt.fa_dec) {
-                        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, vb, ggml_view_2d(ctx, cv, nc, n_enc, cv->nb[1], s * cv->nb[2])));
-                    } else {
-                        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_transpose(ctx, vb),
-                                                                 ggml_view_2d(ctx, cv, n_enc, nc, cv->nb[1], s * cv->nb[2])));
-                    }
-                }
-            }
-        }
-    }
-
-    // ---- alignment heads ----
-    if (align_outputs != T2_ALIGN_OUT_NONE && h_ts) {
-        if (defer_ctc) {
-            g.ctc_hidden = h_ts;
-            ggml_set_output(g.ctc_hidden);
-        } else if (B == 1) {
-            build_ctc(ctx, model, h_ts, n_ctc_rows, g);
-        } else {
-            T2_LOG_ERROR("%s: batched chunks need a deferred CTC projection\n", __func__);
-            return false;
-        }
-    }
-    if (align_outputs == T2_ALIGN_OUT_BOUNDARY && h_bnd) {
-        for (int b = 0; b < B; ++b) {
-            auto & c = g.chunks[b];
-            c.bnd = build_boundary(ctx, model, frames(h_bnd, b), c.mel, c.n_enc, c.n_mel);
-            if (B == 1) {
-                ggml_set_name(c.bnd, "boundary_logits");
-            } else {
-                ggml_format_name(c.bnd, "boundary_logits_%d", b);
-            }
-            ggml_set_output(c.bnd);
-            ggml_build_forward_expand(g.gf, c.bnd);
-        }
-        g.bnd = g.chunks[0].bnd;
-    }
-
-    for (auto & d : g.dumps) {
-        ggml_set_output(d.second);
-        ggml_build_forward_expand(g.gf, d.second);
-    }
-    return true;
+    return build_encoder_tail(ctx, rt, model, x, h_ts, h_bnd, align_outputs, n_slots, dump, n_ctc_rows, defer_ctc, g);
 }
 
 static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int n_mel,
