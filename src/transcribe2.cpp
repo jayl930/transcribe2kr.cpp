@@ -884,6 +884,11 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
 
     std::vector<std::string> errors;
     const int n_batch = std::max(1, ctx->rt.n_seq_max);
+    // upstream allocates the decoder KV caches on demand; size them for a full batch
+    // (split and hotword re-decodes reuse the same slots)
+    if (!t2_prepare_kv(ctx->rt, model, n_batch)) {
+        return -3;
+    }
     std::vector<float> feats;
     bool aborted = false;
 
