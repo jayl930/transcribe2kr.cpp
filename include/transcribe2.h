@@ -75,6 +75,11 @@ struct t2_context_params {
     int  n_threads;  // CPU threads (<= 0: number of performance cores)
     bool flash_attn; // use flash attention where the backend supports it
     int  n_batch;    // audio chunks decoded in parallel (<= 0: 8)
+    // (transcribe2kr) optional folder written by scripts/convert-coreml-encoder.py from the same checkpoint:
+    // runs the encoder on the Apple Neural Engine. Chunks it cannot run, or all of them when the folder cannot
+    // be used, go to the usual encoder. macOS prepares the models on the first load, which takes about a
+    // minute, and again when the folder moves or the program or macOS is updated. Needs macOS 15.
+    const char * coreml_encoder;
 };
 
 typedef void (*t2_progress_callback)(struct t2_context * ctx, int progress /* 0-100 */, void * user_data);

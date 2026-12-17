@@ -132,6 +132,17 @@ Function names keep upstream's `t2_` prefix so upstream fixes can still be merge
 scripts/build-xcframework.sh          # → build-apple/transcribe2.xcframework
 ```
 
+## Encoder on the Apple Neural Engine
+
+```bash
+pip install numpy gguf coremltools
+python scripts/convert-coreml-encoder.py models/cohere-transcribe-2.0 -o cohere-encoder
+transcribe2-cli -m model.gguf --coreml-encoder cohere-encoder audio.wav
+```
+
+Core ML runs the encoder blocks and Metal everything else. If it fails, the Metal encoder takes over. The first
+run takes about a minute longer, while macOS prepares the models. Needs macOS 15.
+
 ## Files added by this fork
 
 ```
@@ -139,6 +150,8 @@ src/t2-guard.*                  loop detection and repair
 src/t2-silero.*                 Silero VAD v6 in C++
 assets/silero-vad-v6.gguf       Silero VAD weights (MIT)
 scripts/convert-silero-vad.py   makes the weights file from the silero-vad package
+src/t2-coreml.*                 encoder blocks on the Apple Neural Engine
+scripts/convert-coreml-encoder.py   makes its Core ML models from the official checkpoint
 scripts/build-xcframework.sh    macOS framework build
 ```
 

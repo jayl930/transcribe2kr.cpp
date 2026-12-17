@@ -49,6 +49,11 @@ static bool uses_metal(const t2_runtime & rt) {
 #endif
 }
 
+// (transcribe2kr) whether the next chunk goes to the Neural Engine
+static bool uses_coreml(const t2_runtime & rt) {
+    return t2_coreml_usable(rt.coreml.get());
+}
+
 bool t2_backend_init(t2_runtime & rt, const t2_context_params & params) {
     t2_install_ggml_log();
     ggml_backend_load_all(); // no-op unless backends are built as dynamic libraries
@@ -238,7 +243,8 @@ static size_t map_metal_file(FILE * file, ggml_backend_buffer_type_t buft, std::
     return size;
 }
 
-static ggml_backend_buffer_t bind_metal_weights(void * base, size_t size, gguf_context * gguf,
+// Register bytes [begin, size) of the mapped file.
+static ggml_backend_buffer_t bind_metal_weights(void * base, size_t begin, size_t size, gguf_context * gguf,
                                                 ggml_backend_buffer_type_t buft) {
     const size_t data = gguf_get_data_offset(gguf);
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
@@ -254,7 +260,30 @@ static ggml_backend_buffer_t bind_metal_weights(void * base, size_t size, gguf_c
         }
         largest = std::max(largest, len);
     }
-    return ggml_backend_dev_buffer_from_host_ptr(ggml_backend_buft_get_device(buft), base, size, largest);
+    return ggml_backend_dev_buffer_from_host_ptr(ggml_backend_buft_get_device(buft), static_cast<uint8_t *>(base) + begin,
+                                                 size - begin, largest);
+}
+
+// (transcribe2kr) The end of the encoder blocks in the file, when only feature extractor constants come before
+// them and none of them after it. Otherwise 0.
+static size_t encoder_blocks_end(gguf_context * gguf) {
+    auto in_blocks = [&](int64_t i) {
+        const char * name = gguf_get_tensor_name(gguf, i);
+        return strncmp(name, "enc.sub.", 8) == 0 || strncmp(name, "enc.blk.", 8) == 0;
+    };
+    size_t end = 0;
+    for (int64_t i = 0; i < gguf_get_n_tensors(gguf); ++i) {
+        if (in_blocks(i)) {
+            end = std::max(end, gguf_get_tensor_offset(gguf, i) + gguf_get_tensor_size(gguf, i));
+        }
+    }
+    for (int64_t i = 0; i < gguf_get_n_tensors(gguf); ++i) {
+        if (gguf_get_tensor_offset(gguf, i) < end && !in_blocks(i) &&
+            strncmp(gguf_get_tensor_name(gguf, i), "audio.", 6) != 0) {
+            return 0;
+        }
+    }
+    return end ? gguf_get_data_offset(gguf) + end : 0;
 }
 #endif
 
@@ -281,39 +310,44 @@ static bool concat_qk_norm(ggml_context * ctx, ggml_tensor * q_norm, ggml_tensor
     return true;
 }
 
-static void build_qk_norms(t2_model & model, ggml_backend_buffer_type_t buft) {
-    const auto & hp = model.hp;
-    ggml_init_params ip = { ggml_tensor_overhead() * (size_t) (hp.n_enc_layer + hp.n_dec_layer), nullptr, true };
-    model.ctx_aux = ggml_init(ip);
+// Fused q and k norms for `layers`, or the separate per-tensor path without them.
+template <typename L>
+static void build_qk_norms(std::vector<L> & layers, int n_q, int n_k, t2_model::aux & aux, ggml_backend_buffer_type_t buft) {
+    ggml_init_params ip = { ggml_tensor_overhead() * layers.size(), nullptr, true };
+    aux.ctx = ggml_init(ip);
     std::vector<std::pair<ggml_tensor *, std::vector<float>>> data;
-    bool ok = model.ctx_aux != nullptr;
-    for (auto & L : model.enc) {
-        ok = ok && concat_qk_norm(model.ctx_aux, L.q_norm, L.k_norm, hp.n_enc_head, hp.n_enc_head, L.qk_norm, data);
-    }
-    for (auto & L : model.dec) {
-        ok = ok && concat_qk_norm(model.ctx_aux, L.q_norm, L.k_norm, hp.n_dec_head, hp.n_dec_head_kv, L.qk_norm, data);
+    bool ok = aux.ctx != nullptr;
+    for (auto & l : layers) {
+        ok = ok && concat_qk_norm(aux.ctx, l.q_norm, l.k_norm, n_q, n_k, l.qk_norm, data);
     }
     if (ok) {
-        model.buf_aux = ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_aux, buft);
-        ok = model.buf_aux != nullptr;
+        aux.buf = ggml_backend_alloc_ctx_tensors_from_buft(aux.ctx, buft);
+        ok = aux.buf != nullptr;
     }
     if (!ok) {
-        // keep the separate per-tensor path
-        for (auto & L : model.enc) L.qk_norm = nullptr;
-        for (auto & L : model.dec) L.qk_norm = nullptr;
-        if (model.ctx_aux) {
-            ggml_free(model.ctx_aux);
-            model.ctx_aux = nullptr;
+        for (auto & l : layers) l.qk_norm = nullptr;
+        if (aux.ctx) {
+            ggml_free(aux.ctx);
+            aux.ctx = nullptr;
         }
         return;
     }
-    ggml_backend_buffer_set_usage(model.buf_aux, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_buffer_set_usage(aux.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     for (auto & d : data) {
         ggml_backend_tensor_set(d.first, d.second.data(), 0, ggml_nbytes(d.first));
     }
 }
 
-bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab, ggml_backend_buffer_type_t buft) {
+static void build_enc_qk_norms(t2_model & model, ggml_backend_buffer_type_t buft) {
+    build_qk_norms(model.enc, model.hp.n_enc_head, model.hp.n_enc_head, model.enc_aux, buft);
+}
+
+static void build_dec_qk_norms(t2_model & model, ggml_backend_buffer_type_t buft) {
+    build_qk_norms(model.dec, model.hp.n_dec_head, model.hp.n_dec_head_kv, model.dec_aux, buft);
+}
+
+bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab, ggml_backend_buffer_type_t buft,
+                   bool defer_encoder) {
     const int64_t t_start = t2_time_us();
 
     ggml_context *   ctx_meta = nullptr;
@@ -421,7 +455,8 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
             auto prepare = [&](size_t i) {
                 try {
                     if (i == 0) {
-                        model.buf_w = bind_metal_weights(mapping.get(), mapped_size, gctx, buft);
+                        model.unmapped_size = defer_encoder ? encoder_blocks_end(gctx) : 0;
+                        model.buf_w = bind_metal_weights(mapping.get(), model.unmapped_size, mapped_size, gctx, buft);
                     } else {
                         read_bpe();
                     }
@@ -597,6 +632,10 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
         const size_t  off  = data_offset + gguf_get_tensor_offset(gctx, i);
         total += nb;
         if (model.mapped_weights) {
+            if (off < model.unmapped_size) {
+                model.unmapped.push_back({ t, off });
+                continue;
+            }
             auto * addr = static_cast<uint8_t *>(model.mapped_weights.get()) + off;
             if (ggml_backend_tensor_alloc(model.buf_w, t, addr) != GGML_STATUS_SUCCESS) {
                 T2_LOG_ERROR("%s: failed to bind tensor %s\n", __func__, name);
@@ -627,7 +666,10 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
         }
     }
 
-    build_qk_norms(model, buft);
+    if (model.unmapped.empty()) {
+        build_enc_qk_norms(model, buft);
+    }
+    build_dec_qk_norms(model, buft);
 
     // feature-extractor constants are used on the CPU
     if (t_mel->type != GGML_TYPE_F32 || t_win->type != GGML_TYPE_F32 || t_mel->ne[0] != hp.mel.n_fft / 2 + 1 ||
@@ -638,8 +680,17 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
     }
     model.mel_filters.resize(ggml_nelements(t_mel));
     model.window.resize(ggml_nelements(t_win));
-    ggml_backend_tensor_get(t_mel, model.mel_filters.data(), 0, ggml_nbytes(t_mel));
-    ggml_backend_tensor_get(t_win, model.window.data(), 0, ggml_nbytes(t_win));
+    auto read_constants = [&](const ggml_tensor * t, std::vector<float> & v) {
+        for (const auto & u : model.unmapped) {
+            if (u.first == t) {
+                memcpy(v.data(), static_cast<const uint8_t *>(model.mapped_weights.get()) + u.second, ggml_nbytes(t));
+                return;
+            }
+        }
+        ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+    };
+    read_constants(t_mel, model.mel_filters);
+    read_constants(t_win, model.window);
 
     gguf_free(gctx);
 
@@ -649,15 +700,47 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
     return true;
 }
 
+bool t2_model_map_encoder(t2_model & model, ggml_backend_buffer_type_t buft) {
+    if (model.unmapped.empty()) {
+        return true;
+    }
+    size_t largest = 0;
+    for (const auto & u : model.unmapped) {
+        largest = std::max(largest, ggml_nbytes(u.first));
+    }
+    auto * base = static_cast<uint8_t *>(model.mapped_weights.get());
+    model.buf_enc = ggml_backend_dev_buffer_from_host_ptr(ggml_backend_buft_get_device(buft), base, model.unmapped_size, largest);
+    if (!model.buf_enc) {
+        T2_LOG_ERROR("%s: failed to register the encoder weights\n", __func__);
+        return false;
+    }
+    ggml_backend_buffer_set_usage(model.buf_enc, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (const auto & u : model.unmapped) {
+        if (ggml_backend_tensor_alloc(model.buf_enc, u.first, base + u.second) != GGML_STATUS_SUCCESS) {
+            T2_LOG_ERROR("%s: failed to bind tensor %s\n", __func__, u.first->name);
+            return false;
+        }
+    }
+    model.unmapped.clear();
+    build_enc_qk_norms(model, buft);
+    return true;
+}
+
 void t2_model_free(t2_model & model) {
-    if (model.buf_aux) {
-        ggml_backend_buffer_free(model.buf_aux);
-        model.buf_aux = nullptr;
+    for (auto * aux : { &model.enc_aux, &model.dec_aux }) {
+        if (aux->buf) {
+            ggml_backend_buffer_free(aux->buf);
+        }
+        if (aux->ctx) {
+            ggml_free(aux->ctx);
+        }
+        *aux = {};
     }
-    if (model.ctx_aux) {
-        ggml_free(model.ctx_aux);
-        model.ctx_aux = nullptr;
+    if (model.buf_enc) {
+        ggml_backend_buffer_free(model.buf_enc);
+        model.buf_enc = nullptr;
     }
+    model.unmapped.clear();
     if (model.buf_w) {
         ggml_backend_buffer_free(model.buf_w);
         model.buf_w = nullptr;
@@ -833,6 +916,7 @@ bool t2_prepare_kv(t2_runtime & rt, const t2_model & model, int n_seq) {
 }
 
 void t2_runtime_free(t2_runtime & rt) {
+    rt.coreml.reset();
     if (rt.sched) {
         ggml_backend_sched_free(rt.sched);
         rt.sched = nullptr;
@@ -1038,6 +1122,105 @@ static ggml_tensor * build_boundary(ggml_context * ctx, const t2_model & model, 
     return linear(ctx, h, model.aout_w, model.aout_b); // [2, T_mel]
 }
 
+// The rest of the encoder after the conformer blocks: the final norm, the cross-attention K/V of every
+// decoder layer and the alignment heads. x, h_ts and h_bnd are the raw residuals [D, T * B] after the last
+// block, hp.ts_layer and hp.bnd_layer.
+static bool build_encoder_tail(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, ggml_tensor * x,
+                               ggml_tensor * h_ts, ggml_tensor * h_bnd, int align_outputs, int n_slots, bool dump,
+                               int n_ctc_rows, bool defer_ctc, enc_graph & g) {
+    const auto & hp = model.hp;
+    const int    B  = (int) g.chunks.size();
+    const int    T  = g.n_enc;
+    const int    N  = T * B;
+    const size_t es = sizeof(float);
+
+    x = rms_norm(ctx, x, model.enc_out_norm, hp.enc_eps);
+    if (dump) {
+        g.dumps.push_back({ "enc_out", x });
+    }
+    // frames [b*T, b*T + n_enc) of a [*, N] tensor
+    auto frames = [&](ggml_tensor * t, int b) {
+        return B == 1 ? t : ggml_view_2d(ctx, t, t->ne[0], g.chunks[b].n_enc, t->nb[1], (size_t) b * T * t->nb[1]);
+    };
+
+    // projection to the decoder width, then the cross-attention K/V of every decoder layer into each chunk's slots
+    bool any_slot = false;
+    for (const auto & c : g.chunks) {
+        any_slot = any_slot || c.slot >= 0;
+    }
+    if (any_slot) {
+        ggml_tensor * e = ggml_mul_mat(ctx, model.proj_w, x); // [D_dec, N]
+        if (dump) {
+            g.dumps.push_back({ "enc_proj", e });
+        }
+        const int dhd = hp.dec_head_dim;
+        const int dH  = hp.n_dec_head;
+        const int nc  = dhd * dH;
+        for (int il = 0; il < hp.n_dec_layer; ++il) {
+            const auto &  L   = model.dec[il];
+            ggml_tensor * kv  = ggml_mul_mat(ctx, L.ckv_w, e); // [2*hd*H, N]
+            ggml_tensor * k   = ggml_view_3d(ctx, kv, dhd, dH, N, dhd * es, kv->nb[1], 0);
+            k = ggml_reshape_2d(ctx, rms_norm(ctx, k, L.ck_norm, hp.dec_eps), nc, N);
+            ggml_tensor * v   = ggml_view_2d(ctx, kv, nc, N, kv->nb[1], (size_t) nc * es);
+
+            ggml_tensor * ck = rt.cross_k[il];
+            ggml_tensor * cv = rt.cross_v[il];
+            for (int b = 0; b < B; ++b) {
+                const int slot  = g.chunks[b].slot;
+                const int n_enc = g.chunks[b].n_enc;
+                if (slot < 0) {
+                    continue;
+                }
+                ggml_tensor * kb = frames(k, b);
+                ggml_tensor * vb = frames(v, b);
+                // the same K/V into every slot of [slot, slot + n_slots) (the beams of one chunk)
+                for (int s = slot; s < slot + n_slots; ++s) {
+                    ggml_build_forward_expand(g.gf, ggml_cpy(ctx, kb, ggml_view_2d(ctx, ck, nc, n_enc, ck->nb[1], s * ck->nb[2])));
+                    if (rt.fa_dec) {
+                        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, vb, ggml_view_2d(ctx, cv, nc, n_enc, cv->nb[1], s * cv->nb[2])));
+                    } else {
+                        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_transpose(ctx, vb),
+                                                                 ggml_view_2d(ctx, cv, n_enc, nc, cv->nb[1], s * cv->nb[2])));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- alignment heads ----
+    if (align_outputs != T2_ALIGN_OUT_NONE && h_ts) {
+        if (defer_ctc) {
+            g.ctc_hidden = h_ts;
+            ggml_set_output(g.ctc_hidden);
+        } else if (B == 1) {
+            build_ctc(ctx, model, h_ts, n_ctc_rows, g);
+        } else {
+            T2_LOG_ERROR("%s: batched chunks need a deferred CTC projection\n", __func__);
+            return false;
+        }
+    }
+    if (align_outputs == T2_ALIGN_OUT_BOUNDARY && h_bnd) {
+        for (int b = 0; b < B; ++b) {
+            auto & c = g.chunks[b];
+            c.bnd = build_boundary(ctx, model, frames(h_bnd, b), c.mel, c.n_enc, c.n_mel);
+            if (B == 1) {
+                ggml_set_name(c.bnd, "boundary_logits");
+            } else {
+                ggml_format_name(c.bnd, "boundary_logits_%d", b);
+            }
+            ggml_set_output(c.bnd);
+            ggml_build_forward_expand(g.gf, c.bnd);
+        }
+        g.bnd = g.chunks[0].bnd;
+    }
+
+    for (auto & d : g.dumps) {
+        ggml_set_output(d.second);
+        ggml_build_forward_expand(g.gf, d.second);
+    }
+    return true;
+}
+
 // Encoder graph for g.chunks (n_mel and slot filled in). A single chunk keeps
 // its own shapes. Several chunks are padded to the longest one: padded keys
 // are masked out of attention and padded frames are zeroed before the
@@ -1195,91 +1378,7 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
             g.dumps.push_back({ t2_format("enc_blk_%02d", il), x });
         }
     }
-    x = rms_norm(ctx, x, model.enc_out_norm, eps);
-    if (dump) {
-        g.dumps.push_back({ "enc_out", x });
-    }
-    // frames [b*T, b*T + n_enc) of a [*, N] tensor
-    auto frames = [&](ggml_tensor * t, int b) {
-        return B == 1 ? t : ggml_view_2d(ctx, t, t->ne[0], g.chunks[b].n_enc, t->nb[1], (size_t) b * T * t->nb[1]);
-    };
-
-    // projection to the decoder width, then the cross-attention K/V of every decoder layer into each chunk's slots
-    bool any_slot = false;
-    for (const auto & c : g.chunks) {
-        any_slot = any_slot || c.slot >= 0;
-    }
-    if (any_slot) {
-        ggml_tensor * e = ggml_mul_mat(ctx, model.proj_w, x); // [D_dec, N]
-        if (dump) {
-            g.dumps.push_back({ "enc_proj", e });
-        }
-        const int dhd = hp.dec_head_dim;
-        const int dH  = hp.n_dec_head;
-        const int nc  = dhd * dH;
-        for (int il = 0; il < hp.n_dec_layer; ++il) {
-            const auto &  L   = model.dec[il];
-            ggml_tensor * kv  = ggml_mul_mat(ctx, L.ckv_w, e); // [2*hd*H, N]
-            ggml_tensor * k   = ggml_view_3d(ctx, kv, dhd, dH, N, dhd * es, kv->nb[1], 0);
-            k = ggml_reshape_2d(ctx, rms_norm(ctx, k, L.ck_norm, hp.dec_eps), nc, N);
-            ggml_tensor * v   = ggml_view_2d(ctx, kv, nc, N, kv->nb[1], (size_t) nc * es);
-
-            ggml_tensor * ck = rt.cross_k[il];
-            ggml_tensor * cv = rt.cross_v[il];
-            for (int b = 0; b < B; ++b) {
-                const int slot  = g.chunks[b].slot;
-                const int n_enc = g.chunks[b].n_enc;
-                if (slot < 0) {
-                    continue;
-                }
-                ggml_tensor * kb = frames(k, b);
-                ggml_tensor * vb = frames(v, b);
-                // the same K/V into every slot of [slot, slot + n_slots) (the beams of one chunk)
-                for (int s = slot; s < slot + n_slots; ++s) {
-                    ggml_build_forward_expand(g.gf, ggml_cpy(ctx, kb, ggml_view_2d(ctx, ck, nc, n_enc, ck->nb[1], s * ck->nb[2])));
-                    if (rt.fa_dec) {
-                        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, vb, ggml_view_2d(ctx, cv, nc, n_enc, cv->nb[1], s * cv->nb[2])));
-                    } else {
-                        ggml_build_forward_expand(g.gf, ggml_cpy(ctx, ggml_transpose(ctx, vb),
-                                                                 ggml_view_2d(ctx, cv, n_enc, nc, cv->nb[1], s * cv->nb[2])));
-                    }
-                }
-            }
-        }
-    }
-
-    // ---- alignment heads ----
-    if (align_outputs != T2_ALIGN_OUT_NONE && h_ts) {
-        if (defer_ctc) {
-            g.ctc_hidden = h_ts;
-            ggml_set_output(g.ctc_hidden);
-        } else if (B == 1) {
-            build_ctc(ctx, model, h_ts, n_ctc_rows, g);
-        } else {
-            T2_LOG_ERROR("%s: batched chunks need a deferred CTC projection\n", __func__);
-            return false;
-        }
-    }
-    if (align_outputs == T2_ALIGN_OUT_BOUNDARY && h_bnd) {
-        for (int b = 0; b < B; ++b) {
-            auto & c = g.chunks[b];
-            c.bnd = build_boundary(ctx, model, frames(h_bnd, b), c.mel, c.n_enc, c.n_mel);
-            if (B == 1) {
-                ggml_set_name(c.bnd, "boundary_logits");
-            } else {
-                ggml_format_name(c.bnd, "boundary_logits_%d", b);
-            }
-            ggml_set_output(c.bnd);
-            ggml_build_forward_expand(g.gf, c.bnd);
-        }
-        g.bnd = g.chunks[0].bnd;
-    }
-
-    for (auto & d : g.dumps) {
-        ggml_set_output(d.second);
-        ggml_build_forward_expand(g.gf, d.second);
-    }
-    return true;
+    return build_encoder_tail(ctx, rt, model, x, h_ts, h_bnd, align_outputs, n_slots, dump, n_ctc_rows, defer_ctc, g);
 }
 
 static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_model & model, int n_mel,
@@ -1292,8 +1391,11 @@ static bool build_encoder(ggml_context * ctx, const t2_runtime & rt, const t2_mo
 }
 
 bool t2_reserve_stream_encoder(t2_runtime & rt, const t2_model & model, int n_frames, int align_outputs, int & capacity) {
-    if (n_frames <= capacity || !uses_metal(rt) || t2_dump_dir()) {
+    if (n_frames <= capacity || !uses_metal(rt) || t2_dump_dir() || uses_coreml(rt)) {
         return true;
+    }
+    if (rt.map_encoder && !rt.map_encoder()) {
+        return false;
     }
 
     // A growing window can otherwise replace the Metal compute buffer at
@@ -1415,8 +1517,10 @@ int t2_encoder_frames(const t2_model & model, int n_mel) {
     return n;
 }
 
+static const char * taps_dir();
+
 bool t2_can_batch_encode(const t2_runtime & rt, const t2_model & model, int align_outputs) {
-    return uses_metal(rt) && rt.fa_enc && !t2_dump_dir() &&
+    return uses_metal(rt) && rt.fa_enc && !t2_dump_dir() && !taps_dir() && !uses_coreml(rt) &&
            (align_outputs == T2_ALIGN_OUT_NONE || can_select_ctc(rt, model, align_outputs));
 }
 
@@ -1438,6 +1542,9 @@ bool t2_encode_batch(t2_runtime & rt, const t2_model & model, const std::vector<
             T2_LOG_ERROR("%s: %d mel frames are too short for a batch\n", __func__, c.n_frames);
             return false;
         }
+    }
+    if (rt.map_encoder && !rt.map_encoder()) {
+        return false;
     }
 
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
@@ -1513,6 +1620,108 @@ bool t2_encode_batch(t2_runtime & rt, const t2_model & model, const std::vector<
     return true;
 }
 
+// (transcribe2kr) t2_encode for a chunk whose conformer blocks already ran elsewhere.
+static bool encode_tail(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, t2_enc_taps & taps,
+                        int align_outputs, int slot, int n_slots, t2_encoder_out & out,
+                        const std::vector<int32_t> * ctc_ids, bool defer_ctc) {
+    const auto & hp    = model.hp;
+    const int    n_enc = t2_encoder_frames(model, n_frames);
+    if (slot >= 0 && n_enc > rt.n_audio_ctx) {
+        T2_LOG_ERROR("%s: %d encoder frames exceed the capacity of %d\n", __func__, n_enc, rt.n_audio_ctx);
+        return false;
+    }
+    const bool select_ctc = can_select_ctc(rt, model, align_outputs);
+    const bool defer      = select_ctc && slot >= 0 && defer_ctc;
+    const int  n_ctc_rows = select_ctc && slot < 0 && ctc_ids && ctc_ids->size() < (size_t) hp.n_ctc_vocab
+                                ? (int) ctc_ids->size() : 0;
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+        ggml_init({ rt.graph_meta.size(), rt.graph_meta.data(), true }), ggml_free);
+    enc_graph g;
+    g.gf    = ggml_new_graph_custom(ctx.get(), T2_MAX_NODES, false);
+    g.n_enc = n_enc;
+    g.chunks.assign(1, {});
+    g.chunks[0].n_mel = n_frames;
+    g.chunks[0].slot  = slot;
+    g.chunks[0].n_enc = n_enc;
+    auto input = [&](int width, int rows) {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, rows);
+        ggml_set_input(t);
+        return t;
+    };
+    ggml_tensor * x     = input(hp.n_enc_state, n_enc);
+    ggml_tensor * h_ts  = align_outputs != T2_ALIGN_OUT_NONE && !defer ? input(hp.n_enc_state, n_enc) : nullptr;
+    ggml_tensor * h_bnd = align_outputs == T2_ALIGN_OUT_BOUNDARY ? input(hp.n_enc_state, n_enc) : nullptr;
+    g.mel = g.chunks[0].mel = h_bnd ? input(hp.n_mels, n_frames) : nullptr;
+    if (!build_encoder_tail(ctx.get(), rt, model, x, h_ts, h_bnd, align_outputs, n_slots, false, n_ctc_rows, false, g)) {
+        return false;
+    }
+    if (ggml_graph_n_nodes(g.gf) > 0) {
+        if (!alloc_encoder_graph(rt, model, g, ctc_ids)) {
+            return false;
+        }
+        auto set = [](ggml_tensor * t, const float * data) {
+            if (t && t->buffer) {
+                ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+            }
+        };
+        set(x, taps.last.data());
+        set(h_ts, taps.ts.data());
+        set(h_bnd, taps.bnd.data());
+        set(g.mel, mel);
+        if (ggml_backend_sched_graph_compute(rt.sched, g.gf) != GGML_STATUS_SUCCESS) {
+            T2_LOG_ERROR("%s: graph compute failed\n", __func__);
+            return false;
+        }
+    }
+
+    for (int s = slot; slot >= 0 && s < slot + n_slots; ++s) {
+        rt.n_enc[s] = n_enc;
+    }
+    out.n_enc = n_enc;
+    out.n_mel = n_frames;
+    out.n_ctc = g.ctc ? (int) g.ctc->ne[0] : 0;
+    out.ctc_hidden.clear();
+    if (defer) {
+        out.ctc_hidden.swap(taps.ts);
+    }
+    read_tensor(g.ctc, out.ctc_logits);
+    read_tensor(g.bnd, out.bnd_logits);
+    return true;
+}
+
+// (transcribe2kr) Debug hook: T2_TAPS_DIR holds residuals computed elsewhere, to test another encoder with the
+// real decoder. Chunks are named by a hash of their features. A chunk without residuals gets its features
+// written to <hash>.mel instead and is encoded as usual. Raw float32 files: <hash>.mel [n_frames][n_mels],
+// <hash>.last, .ts and .bnd [n_enc][n_enc_state].
+static const char * taps_dir() {
+    static const char * dir = std::getenv("T2_TAPS_DIR");
+    return dir;
+}
+
+static bool read_taps(const t2_model & model, const float * mel, int n_frames, t2_enc_taps & taps) {
+    const size_t n_mel  = (size_t) n_frames * model.hp.n_mels;
+    uint64_t     hash   = 14695981039346656037ull; // FNV-1a
+    const auto * bytes  = reinterpret_cast<const uint8_t *>(mel);
+    for (size_t i = 0; i < n_mel * sizeof(float); ++i) {
+        hash = (hash ^ bytes[i]) * 1099511628211ull;
+    }
+    const std::string base = t2_format("%s/%016llx", taps_dir(), (unsigned long long) hash);
+    auto read = [&](const char * ext, std::vector<float> & v) {
+        std::unique_ptr<FILE, decltype(&fclose)> f(ggml_fopen((base + ext).c_str(), "rb"), fclose);
+        v.resize((size_t) t2_encoder_frames(model, n_frames) * model.hp.n_enc_state);
+        return f && fread(v.data(), sizeof(float), v.size(), f.get()) == v.size() && fgetc(f.get()) == EOF;
+    };
+    if (read(".last", taps.last) && read(".ts", taps.ts) && read(".bnd", taps.bnd)) {
+        return true;
+    }
+    std::unique_ptr<FILE, decltype(&fclose)> f(ggml_fopen((base + ".mel").c_str(), "wb"), fclose);
+    if (!f || fwrite(mel, sizeof(float), n_mel, f.get()) != n_mel) {
+        T2_LOG_WARN("%s: cannot write %s.mel\n", __func__, base.c_str());
+    }
+    return false;
+}
+
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs, int slot,
                int n_slots, t2_encoder_out & out, const std::function<void()> & prepare_next,
                const std::vector<int32_t> * ctc_ids, bool defer_ctc) {
@@ -1521,6 +1730,28 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
     n_slots = std::max(1, n_slots);
     if (slot >= 0 && slot + n_slots > (int) rt.n_enc.size()) {
         T2_LOG_ERROR("%s: slots %d..%d out of range\n", __func__, slot, slot + n_slots - 1);
+        return false;
+    }
+
+    t2_enc_taps taps;
+    bool        have_taps = taps_dir() && read_taps(model, mel, n_frames, taps);
+    std::vector<float> features;
+    const bool coreml = !have_taps && !dump && uses_coreml(rt);
+    if (coreml) {
+        if (prepare_next) {
+            // it may reuse the storage, which the boundary head and the fallback still need
+            features.assign(mel, mel + (size_t) n_frames * model.hp.n_mels);
+            mel = features.data();
+        }
+        have_taps = t2_coreml_encode(rt.coreml.get(), mel, n_frames, t2_encoder_frames(model, n_frames), taps, prepare_next);
+    }
+    if (have_taps) {
+        const bool ok = encode_tail(rt, model, mel, n_frames, taps, align_outputs, slot, n_slots, out, ctc_ids, defer_ctc);
+        rt.t_encode_us += t2_time_us() - t_start;
+        rt.n_encode++;
+        return ok;
+    }
+    if (rt.map_encoder && !rt.map_encoder()) {
         return false;
     }
 
@@ -1550,7 +1781,7 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
     const auto status = ggml_backend_sched_graph_compute_async(rt.sched, g.gf);
     // The input tensor owns a copy. Only debug dumps still need the original
     // features. Use Metal's execution window before waiting for the outputs.
-    if (status == GGML_STATUS_SUCCESS && prepare_next && !dump && uses_metal(rt)) {
+    if (status == GGML_STATUS_SUCCESS && prepare_next && !coreml && !dump && uses_metal(rt)) {
         prepare_next();
     }
     ggml_backend_sched_synchronize(rt.sched);

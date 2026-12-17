@@ -9,6 +9,7 @@
 // model definition, GGUF loading and ggml compute graphs
 #pragma once
 
+#include "t2-coreml.h"
 #include "t2-mel.h"
 #include "t2-tokenizer.h"
 #include "transcribe2.h"
@@ -156,8 +157,17 @@ struct t2_model {
     std::map<std::string, ggml_tensor *> tensors;
 
     // weights derived at load time, not part of the GGUF file
-    ggml_context *        ctx_aux = nullptr;
-    ggml_backend_buffer_t buf_aux = nullptr;
+    struct aux {
+        ggml_context *        ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+    };
+    aux enc_aux, dec_aux;
+
+    // (transcribe2kr) Weights of the subsampling and the encoder blocks that are not registered with Metal,
+    // because Core ML runs those. They stay untouched pages of the mapping until t2_model_map_encoder.
+    std::vector<std::pair<ggml_tensor *, size_t>> unmapped; // with their offsets in the file
+    size_t                unmapped_size = 0;                // they are in the first bytes of the file
+    ggml_backend_buffer_t buf_enc       = nullptr;
 };
 
 // backends, scheduler and the persistent decoder caches
@@ -192,6 +202,10 @@ struct t2_runtime {
     int                         n_seq_max   = 1;  // configured decoder batch limit
     std::vector<int>            n_enc;            // encoder frames in each allocated KV slot
 
+    // (transcribe2kr) encoder blocks on the Neural Engine, and t2_model_map_encoder for this context's model
+    std::unique_ptr<t2_coreml, void (*)(t2_coreml *)> coreml{ nullptr, t2_coreml_free };
+    std::function<bool()>                             map_encoder;
+
     std::vector<uint8_t> graph_meta;
     std::vector<uint8_t> graph_meta_alt; // decoder chains on sched_alt
 
@@ -205,7 +219,11 @@ bool t2_backend_init(t2_runtime & rt, const t2_context_params & params);
 // buffer type for the weights (the GPU's when one is used)
 ggml_backend_buffer_type_t t2_weights_buft(const t2_runtime & rt);
 // 2. read the GGUF file: hyperparameters, vocabularies and weights (into `buft`)
-bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab, ggml_backend_buffer_type_t buft);
+// (transcribe2kr) with defer_encoder, leave the encoder weights out where that saves memory (model.unmapped)
+bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab, ggml_backend_buffer_type_t buft,
+                   bool defer_encoder = false);
+// (transcribe2kr) register the weights that were left out; does nothing when there are none
+bool t2_model_map_encoder(t2_model & model, ggml_backend_buffer_type_t buft);
 void t2_model_free(t2_model & model);
 // 3. allocate the decoder caches (for `n_seq_max` parallel sequences) and the scheduler
 bool t2_runtime_alloc(t2_runtime & rt, const t2_model & model, int n_seq_max);
