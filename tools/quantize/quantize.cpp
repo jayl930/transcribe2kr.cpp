@@ -6,6 +6,11 @@
 //
 // Only the matrices of the encoder / decoder / CTC head are quantized; norms, biases, convolution
 // kernels, the word boundary head and the feature-extractor constants are kept as they are.
+//
+// (transcribe2kr) TYPE `same` keeps every tensor as it is. --no-encoder leaves out the subsampling and the
+// encoder blocks, which the Core ML encoder (scripts/convert-coreml-encoder.py) runs instead:
+//
+//   transcribe2-quantize cohere-transcribe-2.0-q8_0.gguf cohere-transcribe-2.0-q8_0-no-encoder.gguf same --no-encoder
 #include "ggml.h"
 #include "gguf.h"
 
@@ -39,6 +44,10 @@ static const qtype_info k_types[] = {
     { "q5_k", GGML_TYPE_Q5_K, 17 }, { "q4_k", GGML_TYPE_Q4_K, 15 }, { "q3_k", GGML_TYPE_Q3_K, 12 },
 };
 
+static bool is_encoder_block(const char * name) {
+    return strncmp(name, "enc.sub.", 8) == 0 || strncmp(name, "enc.blk.", 8) == 0;
+}
+
 static bool is_quantizable(const std::string & name) {
     static const std::regex re(
         "^(enc\\.sub\\.out|proj|dec\\.tok_embd|align\\.ctc"
@@ -63,20 +72,24 @@ static void to_f32(const ggml_tensor * t, const uint8_t * src, std::vector<float
 
 int main(int argc, char ** argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s IN.gguf OUT.gguf TYPE [--keep-embd] [-t THREADS] [-v]\n  TYPE:", argv[0]);
+        fprintf(stderr, "usage: %s IN.gguf OUT.gguf TYPE [--keep-embd] [--no-encoder] [-t THREADS] [-v]\n  TYPE: same", argv[0]);
         for (const auto & t : k_types) {
             fprintf(stderr, " %s", t.name);
         }
-        fprintf(stderr, "\n  --keep-embd: keep the token embedding / output projection at 8 bits (q8_0) or more\n");
+        fprintf(stderr, "\n  --keep-embd: keep the token embedding / output projection at 8 bits (q8_0) or more\n"
+                        "  --no-encoder: leave out the subsampling and encoder blocks, for use with a Core ML encoder only\n");
         return 1;
     }
     const std::string fin = argv[1], fout = argv[2], tname = argv[3];
-    bool keep_embd = false;
-    bool verbose   = false;
+    bool keep_embd  = false;
+    bool no_encoder = false;
+    bool verbose    = false;
     int  n_threads = (int) std::max(1u, std::thread::hardware_concurrency() / 2);
     for (int i = 4; i < argc; ++i) {
         if (!strcmp(argv[i], "--keep-embd")) {
             keep_embd = true;
+        } else if (!strcmp(argv[i], "--no-encoder")) {
+            no_encoder = true;
         } else if (!strcmp(argv[i], "-v")) {
             verbose = true;
         } else if (!strcmp(argv[i], "-t") && i + 1 < argc) {
@@ -89,7 +102,8 @@ int main(int argc, char ** argv) {
             qt = &t;
         }
     }
-    if (!qt) {
+    const bool same = tname == "same";
+    if (!qt && !same) {
         fprintf(stderr, "error: unknown type %s\n", tname.c_str());
         return 1;
     }
@@ -103,15 +117,22 @@ int main(int argc, char ** argv) {
     }
     gguf_context * gout = gguf_init_empty();
     gguf_set_kv(gout, gin);
-    gguf_set_val_u32(gout, "general.file_type", (uint32_t) qt->ftype);
+    if (qt) {
+        gguf_set_val_u32(gout, "general.file_type", (uint32_t) qt->ftype);
+    }
 
     const int64_t n_tensors = gguf_get_n_tensors(gin);
     std::vector<ggml_type> new_types(n_tensors);
+    std::vector<bool>      kept(n_tensors, true);
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char *  name = gguf_get_tensor_name(gin, i);
         ggml_tensor * t    = ggml_get_tensor(ctx_meta, name);
         ggml_type     nt   = t->type;
-        if (is_quantizable(name) && ggml_n_dims(t) == 2) {
+        if (no_encoder && is_encoder_block(name)) {
+            kept[i] = false;
+            continue;
+        }
+        if (qt && is_quantizable(name) && ggml_n_dims(t) == 2) {
             nt = qt->type;
             if (keep_embd && !strcmp(name, "dec.tok_embd.weight") && ggml_type_size(nt) * 32 / ggml_blck_size(nt) < 34) {
                 nt = GGML_TYPE_Q8_0;
@@ -143,6 +164,9 @@ int main(int argc, char ** argv) {
     std::vector<float>   f32;
     size_t total_in = 0, total_out = 0;
     for (int64_t i = 0; i < n_tensors; ++i) {
+        if (!kept[i]) {
+            continue;
+        }
         const char *  name = gguf_get_tensor_name(gin, i);
         ggml_tensor * t    = ggml_get_tensor(ctx_meta, name);
         const size_t  nb   = ggml_nbytes(t);
@@ -203,6 +227,7 @@ int main(int argc, char ** argv) {
     gguf_free(gout);
     ggml_free(ctx_meta);
     ggml_quantize_free();
-    printf("%s: %.2f MB -> %.2f MB (%s)\n", fout.c_str(), total_in / 1e6, total_out / 1e6, qt->name);
+    printf("%s: %.2f MB -> %.2f MB (%s%s)\n", fout.c_str(), total_in / 1e6, total_out / 1e6, qt ? qt->name : "same",
+           no_encoder ? ", no encoder blocks" : "");
     return 0;
 }

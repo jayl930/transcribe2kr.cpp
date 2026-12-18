@@ -79,6 +79,8 @@ struct t2_context_params {
     // runs the encoder on the Apple Neural Engine. Chunks it cannot run, or all of them when the folder cannot
     // be used, go to the usual encoder. macOS prepares the models on the first load, which takes about a
     // minute, and again when the folder moves or the program or macOS is updated. Needs macOS 15.
+    // A model file written with `transcribe2-quantize ... --no-encoder` has no usual encoder: it needs this
+    // folder, and a chunk Core ML cannot run fails instead of going to the GPU.
     const char * coreml_encoder;
 };
 
