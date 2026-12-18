@@ -519,43 +519,52 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
         return it->second;
     };
 
-    model.sub_conv0_w = get("enc.sub.conv0.weight");
-    model.sub_conv0_b = get("enc.sub.conv0.bias");
-    for (int i = 0; i < 2; ++i) {
-        model.sub_dw_w[i] = get(t2_format("enc.sub.dw%d.weight", i + 1));
-        model.sub_dw_b[i] = get(t2_format("enc.sub.dw%d.bias", i + 1));
-        model.sub_pw_w[i] = get(t2_format("enc.sub.pw%d.weight", i + 1));
-        model.sub_pw_b[i] = get(t2_format("enc.sub.pw%d.bias", i + 1));
+    // (transcribe2kr) A file without the subsampling and encoder blocks runs them on Core ML only.
+    model.has_encoder = model.tensors.count("enc.sub.conv0.weight") != 0;
+    if (!model.has_encoder && !defer_encoder) {
+        T2_LOG_ERROR("%s: %s has no encoder blocks; it needs the Core ML encoder\n", __func__, path.c_str());
+        gguf_free(gctx);
+        return false;
     }
-    model.sub_out_w = get("enc.sub.out.weight");
-    model.sub_out_b = get("enc.sub.out.bias");
-
-    model.enc.resize(hp.n_enc_layer);
-    for (int il = 0; il < hp.n_enc_layer; ++il) {
-        auto & L = model.enc[il];
-        const std::string p = t2_format("enc.blk.%d.", il);
-        for (int f = 0; f < 2; ++f) {
-            auto & F = f == 0 ? L.ffn1 : L.ffn2;
-            const std::string q = p + (f == 0 ? "ffn1" : "ffn2");
-            F.norm      = get(q + "_norm.weight");
-            F.gate_up_w = get(q + ".gate_up.weight");
-            F.gate_up_b = get(q + ".gate_up.bias");
-            F.down_w    = get(q + ".down.weight");
-            F.down_b    = get(q + ".down.bias");
+    if (model.has_encoder) {
+        model.sub_conv0_w = get("enc.sub.conv0.weight");
+        model.sub_conv0_b = get("enc.sub.conv0.bias");
+        for (int i = 0; i < 2; ++i) {
+            model.sub_dw_w[i] = get(t2_format("enc.sub.dw%d.weight", i + 1));
+            model.sub_dw_b[i] = get(t2_format("enc.sub.dw%d.bias", i + 1));
+            model.sub_pw_w[i] = get(t2_format("enc.sub.pw%d.weight", i + 1));
+            model.sub_pw_b[i] = get(t2_format("enc.sub.pw%d.bias", i + 1));
         }
-        L.attn_norm = get(p + "attn_norm.weight");
-        L.qkv_w     = get(p + "attn.qkv.weight");
-        L.o_w       = get(p + "attn.o.weight");
-        L.o_b       = get(p + "attn.o.bias");
-        L.q_norm    = get(p + "attn.q_norm.weight");
-        L.k_norm    = get(p + "attn.k_norm.weight");
-        L.conv_norm = get(p + "conv_norm.weight");
-        L.pw1_w     = get(p + "conv.pw1.weight");
-        L.pw1_b     = get(p + "conv.pw1.bias");
-        L.dw_w      = get(p + "conv.dw.weight");
-        L.dw_b      = get(p + "conv.dw.bias");
-        L.pw2_w     = get(p + "conv.pw2.weight");
-        L.pw2_b     = get(p + "conv.pw2.bias");
+        model.sub_out_w = get("enc.sub.out.weight");
+        model.sub_out_b = get("enc.sub.out.bias");
+
+        model.enc.resize(hp.n_enc_layer);
+        for (int il = 0; il < hp.n_enc_layer; ++il) {
+            auto & L = model.enc[il];
+            const std::string p = t2_format("enc.blk.%d.", il);
+            for (int f = 0; f < 2; ++f) {
+                auto & F = f == 0 ? L.ffn1 : L.ffn2;
+                const std::string q = p + (f == 0 ? "ffn1" : "ffn2");
+                F.norm      = get(q + "_norm.weight");
+                F.gate_up_w = get(q + ".gate_up.weight");
+                F.gate_up_b = get(q + ".gate_up.bias");
+                F.down_w    = get(q + ".down.weight");
+                F.down_b    = get(q + ".down.bias");
+            }
+            L.attn_norm = get(p + "attn_norm.weight");
+            L.qkv_w     = get(p + "attn.qkv.weight");
+            L.o_w       = get(p + "attn.o.weight");
+            L.o_b       = get(p + "attn.o.bias");
+            L.q_norm    = get(p + "attn.q_norm.weight");
+            L.k_norm    = get(p + "attn.k_norm.weight");
+            L.conv_norm = get(p + "conv_norm.weight");
+            L.pw1_w     = get(p + "conv.pw1.weight");
+            L.pw1_b     = get(p + "conv.pw1.bias");
+            L.dw_w      = get(p + "conv.dw.weight");
+            L.dw_b      = get(p + "conv.dw.bias");
+            L.pw2_w     = get(p + "conv.pw2.weight");
+            L.pw2_b     = get(p + "conv.pw2.bias");
+        }
     }
     model.enc_out_norm = get("enc.out_norm.weight");
     model.proj_w       = get("proj.weight");
@@ -666,7 +675,7 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
         }
     }
 
-    if (model.unmapped.empty()) {
+    if (model.unmapped.empty() && model.has_encoder) {
         build_enc_qk_norms(model, buft);
     }
     build_dec_qk_norms(model, buft);
@@ -701,6 +710,10 @@ bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab,
 }
 
 bool t2_model_map_encoder(t2_model & model, ggml_backend_buffer_type_t buft) {
+    if (!model.has_encoder) {
+        T2_LOG_ERROR("%s: this model file has no encoder blocks, and the Core ML encoder cannot run them\n", __func__);
+        return false;
+    }
     if (model.unmapped.empty()) {
         return true;
     }

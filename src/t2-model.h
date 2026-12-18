@@ -168,6 +168,9 @@ struct t2_model {
     std::vector<std::pair<ggml_tensor *, size_t>> unmapped; // with their offsets in the file
     size_t                unmapped_size = 0;                // they are in the first bytes of the file
     ggml_backend_buffer_t buf_enc       = nullptr;
+    // (transcribe2kr) false for a file written by `transcribe2-quantize --no-encoder`: it has no subsampling or
+    // encoder blocks, so only Core ML can run the encoder (see t2_context_params.coreml_encoder).
+    bool                  has_encoder   = true;
 };
 
 // backends, scheduler and the persistent decoder caches
@@ -222,7 +225,8 @@ ggml_backend_buffer_type_t t2_weights_buft(const t2_runtime & rt);
 // (transcribe2kr) with defer_encoder, leave the encoder weights out where that saves memory (model.unmapped)
 bool t2_model_load(const std::string & path, t2_model & model, t2_vocab & vocab, ggml_backend_buffer_type_t buft,
                    bool defer_encoder = false);
-// (transcribe2kr) register the weights that were left out; does nothing when there are none
+// (transcribe2kr) register the weights that were left out; does nothing when there are none, fails when the
+// file has no encoder blocks (model.has_encoder)
 bool t2_model_map_encoder(t2_model & model, ggml_backend_buffer_type_t buft);
 void t2_model_free(t2_model & model);
 // 3. allocate the decoder caches (for `n_seq_max` parallel sequences) and the scheduler
