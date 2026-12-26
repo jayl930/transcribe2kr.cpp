@@ -233,6 +233,18 @@ T2_API int t2_silero_chunks(struct t2_silero * vad, const float * samples, int n
                             struct t2_vad_params params, double ** bounds);
 T2_API void t2_vad_free(void * p);
 
+// Audio that arrives piece by piece: one state per audio stream carries the model's memory between calls.
+// Pushing the pieces gives the same probabilities as t2_silero_probs() on all of the audio, one for each
+// 512-sample window that is complete; samples short of a window wait for the next push. States may share a
+// t2_silero, also from different threads; it must outlive them. A state is used by one thread at a time.
+struct t2_silero_state;
+
+T2_API struct t2_silero_state * t2_silero_state_init(const struct t2_silero * vad); // NULL on error
+T2_API void                     t2_silero_state_reset(struct t2_silero_state * state); // start of new audio
+T2_API void                     t2_silero_state_free(struct t2_silero_state * state);
+// returns the count (0 when no window is complete yet, < 0 on error), *probs is released with t2_vad_free()
+T2_API int t2_silero_push(struct t2_silero_state * state, const float * samples, int n_samples, float ** probs);
+
 // ---- streaming (real-time) transcription ----
 //
 // Cohere Transcribe 2 is an offline model; streaming re-transcribes a sliding audio buffer

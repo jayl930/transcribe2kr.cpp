@@ -134,31 +134,33 @@ static void conv_block(const t2_silero_model & m, int l, const std::vector<float
     }
 }
 
-std::vector<float> t2_silero_probs(const t2_silero_model & m, const float * x, int64_t n) {
-    const int     W   = T2_SILERO_WINDOW, C = T2_SILERO_CONTEXT;
-    const int64_t nwt = (n + W - 1) / W;
-    std::vector<float> probs((size_t) nwt);
+// appends the probabilities of `nwt` whole windows at x to `probs` and moves the state past them
+static void run_windows(const t2_silero_model & m, t2_silero_stream & st, const float * x, int64_t nwt,
+                        std::vector<float> & probs) {
+    const int W = T2_SILERO_WINDOW, C = T2_SILERO_CONTEXT;
     if (nwt == 0) {
-        return probs;
+        return;
     }
+    const size_t first = probs.size();
+    probs.resize(first + (size_t) nwt);
     const int BLOCK = 1024;
     const int L     = W + C;      // 576 samples into the model
     const int P     = L + C;      // 640 after the right reflection pad
     const int NF    = 4;          // stft frames per window: (640 - 256) / 128 + 1
 
     std::vector<float> frames, spec, mag, a, b, col, gx;
-    std::vector<float> h(128, 0.0f), c(128, 0.0f), gates(512);
+    std::vector<float> gates(512);
+    std::vector<float> & h = st.h;
+    std::vector<float> & c = st.c;
     std::vector<float> buf(P);
 
     for (int64_t w0 = 0; w0 < nwt; w0 += BLOCK) {
         const int nw = (int) std::min<int64_t>(BLOCK, nwt - w0);
         frames.resize((size_t) nw * NF * 256);
         for (int w = 0; w < nw; ++w) {
-            const int64_t s0 = (w0 + w) * W; // first sample of the window
-            for (int i = 0; i < L; ++i) {
-                const int64_t si = s0 - C + i;
-                buf[i] = (si >= 0 && si < n && !(w0 + w == 0 && i < C)) ? x[si] : 0.0f;
-            }
+            const float * start = x + (w0 + w) * W; // first sample of the window
+            std::memcpy(buf.data(), w0 + w == 0 ? st.context.data() : start - C, C * sizeof(float));
+            std::memcpy(buf.data() + C, start, W * sizeof(float));
             for (int j = 0; j < C; ++j) {
                 buf[L + j] = buf[L - 2 - j];
             }
@@ -200,8 +202,38 @@ std::vector<float> t2_silero_probs(const t2_silero_model & m, const float * x, i
                 h[i] = og * std::tanh(c[i]);
                 z += m.final_w[i] * std::max(0.0f, h[i]);
             }
-            probs[(size_t) (w0 + w)] = sigmoid(z);
+            probs[first + (size_t) (w0 + w)] = sigmoid(z);
         }
+    }
+    st.context.assign(x + nwt * W - C, x + nwt * W);
+}
+
+std::vector<float> t2_silero_push(const t2_silero_model & m, t2_silero_stream & st, const float * x, int64_t n) {
+    const int64_t      W = T2_SILERO_WINDOW;
+    std::vector<float> probs;
+    if (!st.rest.empty()) {
+        const int64_t take = std::min<int64_t>(n, W - (int64_t) st.rest.size());
+        st.rest.insert(st.rest.end(), x, x + take);
+        x += take;
+        n -= take;
+        if ((int64_t) st.rest.size() < W) {
+            return probs;
+        }
+        run_windows(m, st, st.rest.data(), 1, probs);
+        st.rest.clear();
+    }
+    const int64_t whole = n / W;
+    run_windows(m, st, x, whole, probs);
+    st.rest.assign(x + whole * W, x + n);
+    return probs;
+}
+
+std::vector<float> t2_silero_probs(const t2_silero_model & m, const float * x, int64_t n) {
+    t2_silero_stream   st;
+    std::vector<float> probs = t2_silero_push(m, st, x, n);
+    if (!st.rest.empty()) {
+        st.rest.resize(T2_SILERO_WINDOW, 0.0f);
+        run_windows(m, st, st.rest.data(), 1, probs);
     }
     return probs;
 }
@@ -303,6 +335,11 @@ struct t2_silero {
     t2_silero_model m;
 };
 
+struct t2_silero_state {
+    const t2_silero * vad;
+    t2_silero_stream  stream;
+};
+
 extern "C" {
 
 struct t2_vad_params t2_vad_default_params(void) {
@@ -340,17 +377,41 @@ void t2_vad_free(void * p) {
     free(p);
 }
 
-int t2_silero_probs(struct t2_silero * v, const float * x, int n, float ** out) {
-    if (!v || !out || (n > 0 && !x) || n < 0) {
-        return -1;
-    }
-    const auto p = t2_silero_probs(v->m, x, n);
+static int to_floats(const std::vector<float> & p, float ** out) {
     *out = (float *) malloc(std::max<size_t>(1, p.size()) * sizeof(float));
     if (!*out) {
         return -1;
     }
     std::copy(p.begin(), p.end(), *out);
     return (int) p.size();
+}
+
+int t2_silero_probs(struct t2_silero * v, const float * x, int n, float ** out) {
+    if (!v || !out || (n > 0 && !x) || n < 0) {
+        return -1;
+    }
+    return to_floats(t2_silero_probs(v->m, x, n), out);
+}
+
+struct t2_silero_state * t2_silero_state_init(const struct t2_silero * v) {
+    return v ? new t2_silero_state{ v, {} } : nullptr;
+}
+
+void t2_silero_state_reset(struct t2_silero_state * s) {
+    if (s) {
+        s->stream = {};
+    }
+}
+
+void t2_silero_state_free(struct t2_silero_state * s) {
+    delete s;
+}
+
+int t2_silero_push(struct t2_silero_state * s, const float * x, int n, float ** out) {
+    if (!s || !out || (n > 0 && !x) || n < 0) {
+        return -1;
+    }
+    return to_floats(t2_silero_push(s->vad->m, s->stream, x, n), out);
 }
 
 static t2_vad_rules rules_of(const t2_vad_params & p) {

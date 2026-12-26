@@ -241,6 +241,9 @@ To cancel a run, set `p.abort_callback` (and `p.abort_user_data`). It is polled 
 run and decoder step, so `t2_full` returns `T2_ERR_ABORTED` within one step and discards partial
 results.
 
+For audio that is still being recorded, `t2_silero_state_init` and `t2_silero_push` keep Silero's memory
+between calls: push the audio piece by piece and get the probability of each finished 32 ms window.
+
 The full API, including segment flags and log-probs, is in [`include/transcribe2.h`](include/transcribe2.h).
 Function names keep upstream's `t2_` prefix to make merging upstream fixes straightforward.
 
