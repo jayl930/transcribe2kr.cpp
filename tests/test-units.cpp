@@ -723,6 +723,85 @@ static void test_silero_model() {
 #endif
 }
 
+// (transcribe2kr) audio pushed in pieces of any size gives the probabilities of the whole
+static void test_silero_push() {
+#ifdef T2_SOURCE_DIR
+    t2_silero * vad = t2_silero_init(T2_SOURCE_DIR "/assets/silero-vad-v6.gguf");
+    CHECK(vad != nullptr);
+    if (!vad) {
+        return;
+    }
+    // 8 s of buzz with a moving pitch and two formants, on and off, so the memory matters
+    std::vector<float> x(16000 * 8 + 300);
+    double phase = 0.0;
+    for (size_t i = 0; i < x.size(); ++i) {
+        const double t = (double) i / 16000.0;
+        phase += 2.0 * 3.14159265358979 * (130.0 + 30.0 * std::sin(2.0 * t)) / 16000.0;
+        double v = 0.0;
+        for (int k = 1; k <= 20; ++k) {
+            const double f = 130.0 * k;
+            v += (std::exp(-std::pow((f - 600.0) / 200.0, 2)) + 0.6 * std::exp(-std::pow((f - 1400.0) / 250.0, 2)) + 0.05) *
+                 std::sin(k * phase);
+        }
+        const bool on = std::fmod(t, 2.0) < 1.3;
+        x[i] = (float) (on ? 0.15 * v * (0.6 + 0.4 * std::sin(2.0 * 3.14159265358979 * 4.0 * t)) : 0.0);
+    }
+    float *   whole = nullptr;
+    const int n     = t2_silero_probs(vad, x.data(), (int) x.size(), &whole);
+    CHECK(n == (int) (x.size() + 511) / 512);
+    const auto range = std::minmax_element(whole, whole + n);
+    CHECK(*range.second - *range.first > 0.05f); // not a flat line that anything would match
+
+    t2_silero_state * st = t2_silero_state_init(vad);
+    CHECK(st != nullptr);
+    const std::vector<float> zeros(512, 0.0f);
+    for (int piece : { 1, 511, 512, 513, 1000, 8000, (int) x.size() }) {
+        t2_silero_state_reset(st);
+        std::vector<float> got;
+        auto push = [&](const float * p, int count) {
+            float *   out = nullptr;
+            const int k   = t2_silero_push(st, p, count, &out);
+            CHECK(k >= 0);
+            got.insert(got.end(), out, out + std::max(0, k));
+            t2_vad_free(out);
+        };
+        for (size_t i = 0; i < x.size(); i += piece) {
+            push(x.data() + i, (int) std::min<size_t>(piece, x.size() - i));
+        }
+        CHECK(got.size() == x.size() / 512);
+        push(zeros.data(), 512 - (int) (x.size() % 512)); // the padding t2_silero_probs gives the last window
+        CHECK((int) got.size() == n);
+        float worst = 0.0f;
+        for (int i = 0; i < std::min(n, (int) got.size()); ++i) {
+            worst = std::max(worst, std::fabs(got[i] - whole[i]));
+        }
+        CHECK(worst < 1e-5f);
+    }
+    // two streams on one model don't disturb each other
+    t2_silero_state * quiet = t2_silero_state_init(vad);
+    t2_silero_state_reset(st);
+    bool same = true;
+    for (int i = 0; i + 512 <= (int) x.size(); i += 512) {
+        float *a = nullptr, *b = nullptr;
+        CHECK(t2_silero_push(st, x.data() + i, 512, &a) == 1);
+        CHECK(t2_silero_push(quiet, zeros.data(), 512, &b) == 1);
+        same = same && std::fabs(a[0] - whole[i / 512]) < 1e-5f;
+        t2_vad_free(a);
+        t2_vad_free(b);
+    }
+    CHECK(same);
+    float * none = nullptr;
+    CHECK(t2_silero_push(st, nullptr, 0, &none) == 0);
+    t2_vad_free(none);
+    CHECK(t2_silero_push(nullptr, x.data(), 1, &none) < 0);
+    CHECK(t2_silero_state_init(nullptr) == nullptr);
+    t2_silero_state_free(quiet);
+    t2_silero_state_free(st);
+    t2_vad_free(whole);
+    t2_silero_free(vad);
+#endif
+}
+
 int main() {
     test_greedy_token();
     test_beam_candidates();
@@ -730,6 +809,7 @@ int main() {
     test_vad();
     test_silero_rules();
     test_silero_model();
+    test_silero_push();
     test_torch_randn();
     test_mel_real_fft();
     test_mel_center_padding();

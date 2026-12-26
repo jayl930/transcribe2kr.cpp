@@ -35,6 +35,18 @@ static constexpr int T2_SILERO_CONTEXT = 64;
 // it window by window with its recurrent state
 std::vector<float> t2_silero_probs(const t2_silero_model & m, const float * x, int64_t n);
 
+// what silero-vad carries from one window to the next, for audio that arrives piece by piece
+struct t2_silero_stream {
+    std::vector<float> context = std::vector<float>(T2_SILERO_CONTEXT, 0.0f); // end of the last window
+    std::vector<float> h       = std::vector<float>(128, 0.0f);
+    std::vector<float> c       = std::vector<float>(128, 0.0f);
+    std::vector<float> rest;                                                  // samples short of a window
+};
+
+// speech probability of each window that `x` completes; the rest waits in `st`. Any split of the same
+// audio gives the probabilities t2_silero_probs gives for all of it
+std::vector<float> t2_silero_push(const t2_silero_model & m, t2_silero_stream & st, const float * x, int64_t n);
+
 struct t2_vad_rules {
     float threshold      = 0.5f;
     float neg_threshold  = -1.0f; // < 0: max(threshold - 0.15, 0.01)
