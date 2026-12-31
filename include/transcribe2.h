@@ -82,6 +82,11 @@ struct t2_context_params {
     // A model file written with `transcribe2-quantize ... --no-encoder` has no usual encoder: it needs this
     // folder, and a chunk Core ML cannot run fails instead of going to the GPU.
     const char * coreml_encoder;
+    // (transcribe2kr) load each part of coreml_encoder for every run and let it go after it, instead of keeping
+    // all of them: about 2 GB less wired memory, for about 0.15 s more per run and more CPU work. t2_full with
+    // the loop guard or another option of the fork sends a batch of chunks through each part, so a long file
+    // takes no longer. The results are the same.
+    bool coreml_rolling;
 };
 
 typedef void (*t2_progress_callback)(struct t2_context * ctx, int progress /* 0-100 */, void * user_data);

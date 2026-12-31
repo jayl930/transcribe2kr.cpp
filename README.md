@@ -126,6 +126,11 @@ audio ──► Silero VAD ──► speech chunks (≤ 35 s, or caller-provided
 - **First run:** macOS compiles the Core ML models for the Neural Engine once (~1 min), and again if
   the folder moves or the app or macOS updates. Subsequent loads take ~0.2 s. Meeting apps should
   warm this up in the background and use Metal until ready (as Tact does).
+- **Memory:** the six parts hold about 2.4 GB of wired memory while they are loaded. With
+  `--coreml-rolling` (`coreml_rolling` in the C API) each run loads a part while the one before it
+  runs and lets it go after it: on an M4 MacBook Air live pieces took 0.3–0.5 GB on average instead
+  of 2.4 GB, with the text 0.2 s later, and a 10-minute file peaked at 1.25 GB instead of 2.98 GB at
+  the same speed. The output is the same.
 
 ## What this project adds
 
@@ -189,6 +194,7 @@ are decoded via `ffmpeg`.
 | Option | Meaning |
 | --- | --- |
 | `--coreml-encoder DIR` | Run the encoder on the Neural Engine (macOS 15+, Apple Silicon) |
+| `--coreml-rolling` | With `--coreml-encoder`: load the encoder's parts for each run instead of keeping them (about 2 GB less memory) |
 | `--guard` | Detect and repair repetition loops |
 | `--guard-temps N`, `--no-guard-split` | Temperature retries (3); disable splitting |
 | `--guard-cr X`, `--guard-wps X` | Compression ratio (2.4) and words/s (5.0) thresholds |
@@ -209,6 +215,7 @@ English [design](docs/feasibility-and-design.md) and [streaming](docs/streaming.
 
 struct t2_context_params cp = t2_context_default_params();
 cp.coreml_encoder = "models/coreml-encoder";             // optional: Neural Engine
+cp.coreml_rolling = true;                                // optional: about 2 GB less memory, text 0.2 s later
 struct t2_context * ctx = t2_init_from_file("model.gguf", cp);
 struct t2_silero  * vad = t2_silero_init("assets/silero-vad-v6.gguf");
 
