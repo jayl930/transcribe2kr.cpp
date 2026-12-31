@@ -60,6 +60,7 @@ struct t2_context_params t2_context_default_params(void) {
     p.flash_attn = true;
     p.n_batch    = 0;
     p.coreml_encoder = nullptr;
+    p.coreml_rolling = false;
     return p;
 }
 
@@ -105,7 +106,7 @@ struct t2_context * t2_init_from_file(const char * path_model, struct t2_context
     ctx->cparams.coreml_encoder = nullptr; // the caller's string
     auto & rt = ctx->rt;
     if (params.coreml_encoder && params.coreml_encoder[0]) {
-        rt.coreml.reset(t2_coreml_load(params.coreml_encoder));
+        rt.coreml.reset(t2_coreml_load(params.coreml_encoder, params.coreml_rolling));
     }
     if (!t2_backend_init(rt, params) ||
         !t2_model_load(path_model, ctx->model, ctx->vocab, t2_weights_buft(rt), rt.coreml != nullptr) ||
@@ -901,11 +902,6 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
 
     std::vector<std::string> errors;
     const int n_batch = std::max(1, ctx->rt.n_seq_max);
-    // upstream allocates the decoder KV caches on demand; size them for a full batch
-    // (split and hotword re-decodes reuse the same slots)
-    if (!t2_prepare_kv(ctx->rt, model, n_batch)) {
-        return -3;
-    }
     std::vector<float> feats;
     bool aborted = false;
 
@@ -915,15 +911,46 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
         const int n = (int) list.size();
         for (int g0 = 0; g0 < n && !aborted; g0 += n_batch) {
             const int n_group = std::min(n_batch, n - g0);
+            // The decoder KV caches grow to the largest group so far, so one short piece doesn't take room for
+            // a full batch. The hotword and temperature passes reuse the group's slots.
+            if (!t2_prepare_kv(ctx->rt, model, n_group)) {
+                return -3;
+            }
             std::vector<t2_encoder_out> enc(n_group);
             std::vector<int>            n_frames(n_group, 0);
             std::vector<int>            maxl(n_group, max_length);
-            for (int b = 0; b < n_group; ++b) {
+            auto features = [&](int b, std::vector<float> & mel) {
                 const auto & ch = list[g0 + b];
                 const int64_t t_mel = t2_time_us();
                 n_frames[b] = t2_compute_features(hp.mel, model.mel_filters.data(), model.window.data(), samples + ch.start,
-                                                  ch.end - ch.start, params.dither, n_threads, feats);
+                                                  ch.end - ch.start, params.dither, n_threads, mel);
                 ctx->t_mel_us += t2_time_us() - t_mel;
+            };
+            // Rolling, the chunks share the loading of the encoder's parts.
+            const bool shared = n_group > 1 && t2_coreml_rolling(ctx->rt.coreml.get());
+            std::vector<std::vector<float>> group_feats(shared ? n_group : 0);
+            std::vector<t2_enc_taps>        taps(n_group);
+            if (shared) {
+                if (ctx->should_abort()) {
+                    return T2_ERR_ABORTED;
+                }
+                std::vector<t2_coreml_chunk> group;
+                for (int b = 0; b < n_group; ++b) {
+                    features(b, group_feats[b]);
+                    if (n_frames[b] > 0) {
+                        group.push_back({ group_feats[b].data(), n_frames[b], t2_encoder_frames(model, n_frames[b]), &taps[b] });
+                    }
+                }
+                const int64_t t_enc = t2_time_us();
+                t2_coreml_encode_group(ctx->rt.coreml.get(), group);
+                ctx->rt.t_encode_us += t2_time_us() - t_enc;
+            }
+            for (int b = 0; b < n_group; ++b) {
+                const auto & ch = list[g0 + b];
+                std::vector<float> & mel = shared ? group_feats[b] : feats;
+                if (!shared) {
+                    features(b, mel);
+                }
                 if (n_frames[b] == 0) {
                     ctx->rt.n_enc[b] = 0;
                     continue;
@@ -931,7 +958,7 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                 if (ctx->should_abort()) {
                     return T2_ERR_ABORTED;
                 }
-                if (!t2_encode(ctx->rt, model, feats.data(), n_frames[b], align_out, b, 1, enc[b])) {
+                if (!t2_encode(ctx->rt, model, mel.data(), n_frames[b], align_out, b, 1, enc[b], {}, nullptr, false, &taps[b])) {
                     return -3;
                 }
                 if (params.max_tokens_per_s > 0.0f) {

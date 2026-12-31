@@ -1737,7 +1737,7 @@ static bool read_taps(const t2_model & model, const float * mel, int n_frames, t
 
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs, int slot,
                int n_slots, t2_encoder_out & out, const std::function<void()> & prepare_next,
-               const std::vector<int32_t> * ctc_ids, bool defer_ctc) {
+               const std::vector<int32_t> * ctc_ids, bool defer_ctc, t2_enc_taps * ready) {
     const int64_t t_start = t2_time_us();
     const bool    dump    = t2_dump_dir() != nullptr;
     n_slots = std::max(1, n_slots);
@@ -1748,6 +1748,10 @@ bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n
 
     t2_enc_taps taps;
     bool        have_taps = taps_dir() && read_taps(model, mel, n_frames, taps);
+    if (!have_taps && ready && !ready->last.empty()) {
+        std::swap(taps, *ready);
+        have_taps = true;
+    }
     std::vector<float> features;
     const bool coreml = !have_taps && !dump && uses_coreml(rt);
     if (coreml) {

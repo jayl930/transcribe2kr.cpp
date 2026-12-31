@@ -261,9 +261,10 @@ bool t2_reserve_stream_encoder(t2_runtime & rt, const t2_model & model, int n_fr
 // It may reuse the input storage, but must not touch the scheduler.
 // For forced alignment, sorted unique ctc_ids allow a reduced projection on mapped Metal models.
 // With defer_ctc, call t2_project_ctc after decoding to finish any deferred projection.
+// (transcribe2kr) ready, unless empty, is what t2_coreml_encode_group made of this chunk; it is taken over.
 bool t2_encode(t2_runtime & rt, const t2_model & model, const float * mel, int n_frames, int align_outputs,
                int slot, int n_slots, t2_encoder_out & out, const std::function<void()> & prepare_next = {},
-               const std::vector<int32_t> * ctc_ids = nullptr, bool defer_ctc = false);
+               const std::vector<int32_t> * ctc_ids = nullptr, bool defer_ctc = false, t2_enc_taps * ready = nullptr);
 
 bool t2_project_ctc(t2_runtime & rt, const t2_model & model, t2_encoder_out & out, const std::vector<int32_t> & ids);
 
