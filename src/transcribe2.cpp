@@ -926,8 +926,9 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                                                   ch.end - ch.start, params.dither, n_threads, mel);
                 ctx->t_mel_us += t2_time_us() - t_mel;
             };
-            // Rolling, the chunks share the loading of the encoder's parts.
-            const bool shared = n_group > 1 && t2_coreml_rolling(ctx->rt.coreml.get());
+            // Rolling, the chunks share the loading of the encoder's parts. Not with a dump directory: t2_encode then
+            // runs the ggml encoder to dump its tensors, and ready taps would skip that.
+            const bool shared = n_group > 1 && !t2_dump_dir() && t2_coreml_rolling(ctx->rt.coreml.get());
             std::vector<std::vector<float>> group_feats(shared ? n_group : 0);
             std::vector<t2_enc_taps>        taps(n_group);
             if (shared) {
