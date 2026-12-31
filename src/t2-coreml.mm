@@ -16,7 +16,8 @@
 struct t2_coreml {
     struct window {
         MLMultiArray * cos, * sin;
-        double         best_s = std::numeric_limits<double>::infinity(); // fastest run
+        // Fastest run of parts that ran before, and of parts just loaded: their first run takes longer.
+        double         best_s[2] = { std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity() };
     };
     NSArray<NSURL *> *   urls;
     NSArray<MLModel *> * parts; // empty when rolling
@@ -255,8 +256,7 @@ static MLModel * load_part(t2_coreml * cm, int i) {
     return model;
 }
 
-// All the jobs through one part, then the next. Rolling, a part is loaded while the one before it runs, and
-// not at the caller's priority: loading is CPU work, which would wait behind everything else on a busy Mac.
+// All the jobs through one part, then the next. Rolling, a part is loaded while the one before it runs.
 static bool run_parts(t2_coreml * cm, std::vector<coreml_job> & jobs) {
     const int        n_parts = (int) cm->urls.count;
     __block MLModel * next   = nil;
@@ -305,6 +305,20 @@ static bool run_parts(t2_coreml * cm, std::vector<coreml_job> & jobs) {
     return ok;
 }
 
+// Rolling, not at the caller's priority: loading and starting the parts is CPU work, which would wait behind
+// everything else on a busy Mac.
+static bool run_jobs(t2_coreml * cm, std::vector<coreml_job> & jobs) {
+    if (!cm->rolling) {
+        return run_parts(cm, jobs);
+    }
+    __block bool              ok    = false;
+    std::vector<coreml_job> * all   = &jobs;
+    dispatch_group_t          group = dispatch_group_create();
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ ok = run_parts(cm, *all); });
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    return ok;
+}
+
 static bool make_job(t2_coreml * cm, const t2_coreml_chunk & chunk, coreml_job & job) {
     const auto it = cm->windows.lower_bound(chunk.n_enc);
     if (it == cm->windows.end() || chunk.n_frames < 1) {
@@ -326,7 +340,7 @@ static void note_result(t2_coreml * cm, bool ok, const std::vector<coreml_job> &
     }
     for (size_t j = 0; ok && j < jobs.size(); ++j) {
         const double seconds = jobs[j].seconds;
-        double &     best_s  = jobs[j].window->best_s;
+        double &     best_s  = jobs[j].window->best_s[cm->rolling && j == 0];
         if (seconds > T2_COREML_SLOW_FACTOR * best_s && seconds > best_s + T2_COREML_SLOW_MIN_S) {
             cm->n_slow++; // the result is still good
         } else {
@@ -354,11 +368,11 @@ bool t2_coreml_encode(t2_coreml * cm, const float * mel, int n_frames, int n_enc
             std::vector<coreml_job> * all  = &jobs;
             if (prepare_next) {
                 dispatch_group_t group = dispatch_group_create();
-                dispatch_group_async(group, cm->queue, ^{ *done = run_parts(cm, *all); });
+                dispatch_group_async(group, cm->queue, ^{ *done = run_jobs(cm, *all); });
                 prepare_next();
                 dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
             } else {
-                ok = run_parts(cm, jobs);
+                ok = run_jobs(cm, jobs);
             }
         }
         T2_LOG_DEBUG("%s: %d frames: %.1f ms\n", __func__, n_enc, jobs[0].seconds * 1e3);
@@ -386,7 +400,7 @@ void t2_coreml_encode_group(t2_coreml * cm, const std::vector<t2_coreml_chunk> &
         // Changing the window between chunks costs time, in every part.
         std::stable_sort(jobs.begin(), jobs.end(),
                          [](const coreml_job & a, const coreml_job & b) { return a.window < b.window; });
-        const bool ok = run_parts(cm, jobs);
+        const bool ok = run_jobs(cm, jobs);
         note_result(cm, ok, jobs);
         for (auto & job : jobs) {
             if (!ok) {
