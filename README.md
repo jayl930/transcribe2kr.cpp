@@ -251,6 +251,9 @@ results.
 For audio that is still being recorded, `t2_silero_state_init` and `t2_silero_push` keep Silero's memory
 between calls: push the audio piece by piece and get the probability of each finished 32 ms window.
 
+Set `p.skip_logprobs = true` if you read no log-probs: they are then not computed, the getters return
+`NAN`, and text, times and flags stay the same.
+
 The full API, including segment flags and log-probs, is in [`include/transcribe2.h`](include/transcribe2.h).
 Function names keep upstream's `t2_` prefix to make merging upstream fixes straightforward.
 

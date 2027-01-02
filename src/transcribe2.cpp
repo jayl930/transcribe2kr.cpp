@@ -92,6 +92,7 @@ struct t2_full_params t2_full_default_params(void) {
     p.hotword_bias            = 8.0f;
     p.abort_callback          = nullptr;
     p.abort_user_data         = nullptr;
+    p.skip_logprobs           = false;
     return p;
 }
 
@@ -625,10 +626,11 @@ struct hot_trie {
 
 // Like t2_greedy_decode, plus: per-sequence max length, temperature sampling (temperature > 0), the
 // log-probability (temperature 1) of every chosen token, and whether a sequence stopped at its max length.
+// Without want_lps, `lps` holds an empty list per sequence; the tokens are the same.
 static int greedy_decode_ex(t2_context * ctx, const std::vector<int32_t> & prompt, const std::vector<int> & max_len,
                             int n_seq, const std::vector<bool> & skip, float temperature, std::mt19937 & rng,
                             std::vector<std::vector<int32_t>> & generated, std::vector<std::vector<float>> & lps,
-                            std::vector<bool> & hit_len, const hot_trie * trie = nullptr) {
+                            std::vector<bool> & hit_len, bool want_lps, const hot_trie * trie = nullptr) {
     auto & rt    = ctx->rt;
     auto & model = ctx->model;
     const int n_vocab = model.hp.n_vocab;
@@ -651,6 +653,8 @@ static int greedy_decode_ex(t2_context * ctx, const std::vector<int32_t> & promp
     std::vector<float>  ebuf;
     std::vector<std::vector<int>> active(n_seq); // hotword trie nodes reached by each sequence
     const bool hot = trie && !trie->empty();
+    // The hotword rewards are compared on log-probabilities too. Comparing raw logits instead could round differently.
+    const bool need_lse = want_lps || hot;
     // Reuse upstream's single-token decoder graph (Metal: speculative argmax chains). A token chosen
     // differently from the argmax (hotword bonus, sampling) only discards the speculated steps.
     t2_decoder_graph step;
@@ -677,28 +681,29 @@ static int greedy_decode_ex(t2_context * ctx, const std::vector<int32_t> & promp
             }
             const float * l = logits.data() + (size_t) s * n_vocab;
             int32_t am;
-            float   mx, sum;
+            float   mx, sum = 0.0f;
 #ifdef __APPLE__
             {   // vectorized (Accelerate): argmax, then sum(exp(l - max))
                 vDSP_Length idx = 0;
                 vDSP_maxvi(l, 1, &mx, &idx, (vDSP_Length) n_vocab);
                 am = (int32_t) idx;
-                ebuf.resize(n_vocab);
-                const float nm = -mx;
-                vDSP_vsadd(l, 1, &nm, ebuf.data(), 1, (vDSP_Length) n_vocab);
-                const int nv = n_vocab;
-                vvexpf(ebuf.data(), ebuf.data(), &nv);
-                vDSP_sve(ebuf.data(), 1, &sum, (vDSP_Length) n_vocab);
+                if (need_lse) {
+                    ebuf.resize(n_vocab);
+                    const float nm = -mx;
+                    vDSP_vsadd(l, 1, &nm, ebuf.data(), 1, (vDSP_Length) n_vocab);
+                    const int nv = n_vocab;
+                    vvexpf(ebuf.data(), ebuf.data(), &nv);
+                    vDSP_sve(ebuf.data(), 1, &sum, (vDSP_Length) n_vocab);
+                }
             }
 #else
-            am  = (int32_t) (std::max_element(l, l + n_vocab) - l);
-            mx  = l[am];
-            sum = 0.0f;
-            for (int v = 0; v < n_vocab; ++v) {
+            am = (int32_t) (std::max_element(l, l + n_vocab) - l);
+            mx = l[am];
+            for (int v = 0; need_lse && v < n_vocab; ++v) {
                 sum += expf(l[v] - mx);
             }
 #endif
-            const float lse = mx + std::log(sum);
+            const float lse = need_lse ? mx + std::log(sum) : 0.0f;
             int32_t next = am;
             // hotword rewards: tokens that start a hotword or continue one in progress
             std::vector<std::pair<int32_t, float>> bonus;
@@ -751,7 +756,9 @@ static int greedy_decode_ex(t2_context * ctx, const std::vector<int32_t> & promp
                 continue;
             }
             generated[s].push_back(next);
-            lps[s].push_back(l[next] - lse);
+            if (want_lps) {
+                lps[s].push_back(l[next] - lse);
+            }
             input[s] = next;
             if (n_past + 1 >= max_len[s]) {
                 done[s]    = true;
@@ -891,17 +898,10 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
     gp.max_words_per_s   = params.guard_max_words_per_s;
     const bool guard     = params.loop_guard;
     std::mt19937 rng(params.seed);
-    hot_trie trie;
-    std::vector<std::string> hot_list;
-    for (int i = 0; params.hotwords && i < params.n_hotwords; ++i) {
-        if (params.hotwords[i] && params.hotwords[i][0]) {
-            hot_list.push_back(params.hotwords[i]);
-            const auto toks = vocab.tokenize(params.hotwords[i]);
-            if (!toks.empty()) {
-                trie.add(toks, params.hotword_bias);
-            }
-        }
-    }
+    const bool want_lps  = !params.skip_logprobs;
+    auto & hot = ctx->hot; // kept from the last call while the strings are the same
+    hot.set(params.hotwords, params.n_hotwords);
+    hot_trie trie; // made for the first near miss: most runs have none
 
     std::vector<std::string> errors;
     const int n_batch = std::max(1, ctx->rt.n_seq_max);
@@ -962,7 +962,12 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                 if (ctx->should_abort()) {
                     return T2_ERR_ABORTED;
                 }
-                if (!t2_encode(ctx->rt, model, mel.data(), n_frames[b], align_out, b, 1, enc[b], {}, nullptr, false, &taps[b])) {
+                // The alignment reads a few dozen of the CTC classes, which are known after decoding: t2_project_ctc
+                // computes only those. Very short chunks get every class now: Metal uses other kernels for them,
+                // which may round differently with fewer classes, and all their scores take little room.
+                const bool defer_ctc = t2_encoder_frames(model, n_frames[b]) >= t2_enc_batch_min_frames;
+                if (!t2_encode(ctx->rt, model, mel.data(), n_frames[b], align_out, b, 1, enc[b], {}, nullptr, defer_ctc,
+                               &taps[b])) {
                     return -3;
                 }
                 if (params.max_tokens_per_s > 0.0f) {
@@ -977,7 +982,7 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
             std::vector<std::vector<int32_t>> toks;
             std::vector<std::vector<float>>   lps;
             std::vector<bool>                 hit;
-            if (int rc = greedy_decode_ex(ctx, prompt, maxl, n_group, skip, 0.0f, rng, toks, lps, hit)) {
+            if (int rc = greedy_decode_ex(ctx, prompt, maxl, n_group, skip, 0.0f, rng, toks, lps, hit, want_lps)) {
                 return rc == T2_ERR_ABORTED ? rc : -4;
             }
             auto text_of = [&](const std::vector<int32_t> & t) {
@@ -989,7 +994,7 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
             // one batch, with the hotword reward; only those near misses are replaced later
             std::vector<std::vector<int32_t>> hot_toks;
             std::vector<bool>                 hot_skip(n_group, true);
-            if (!hot_list.empty()) {
+            if (!hot.words.empty()) {
                 bool any = false;
                 for (int b = 0; b < n_group; ++b) {
                     if (skip[b]) {
@@ -999,18 +1004,33 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                     std::string w;
                     bool near = false;
                     while (!near && is >> w) {
-                        for (const auto & h : hot_list) {
+                        const auto letters = t2_hot_letters(w);
+                        for (size_t i = 0; !near && i < hot.letters.size(); ++i) {
                             bool ex = false;
-                            near = near || t2_hot_near_miss(w, h, ex);
+                            near = t2_hot_near_miss(letters, hot.letters[i], ex);
                         }
                     }
                     hot_skip[b] = !near;
                     any = any || near;
                 }
                 if (any) {
+                    if (hot.tokens.empty()) {
+                        for (const auto & h : hot.words) {
+                            hot.tokens.push_back(vocab.tokenize(h));
+                        }
+                    }
+                    if (trie.empty()) {
+                        for (const auto & t : hot.tokens) {
+                            if (!t.empty()) {
+                                trie.add(t, params.hotword_bias);
+                            }
+                        }
+                    }
+                    // the log-probs of this pass are never read
                     std::vector<std::vector<float>> l2;
                     std::vector<bool>               h2;
-                    if (int rc = greedy_decode_ex(ctx, prompt, maxl, n_group, hot_skip, 0.0f, rng, hot_toks, l2, h2, &trie)) {
+                    if (int rc = greedy_decode_ex(ctx, prompt, maxl, n_group, hot_skip, 0.0f, rng, hot_toks, l2, h2, false,
+                                                  &trie)) {
                         return rc == T2_ERR_ABORTED ? rc : -4;
                     }
                 }
@@ -1039,7 +1059,8 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                         std::vector<std::vector<float>>   l2;
                         std::vector<bool>                 h2;
                         std::vector<int>                  m2(b + 1, maxl[b]);
-                        if (int rc = greedy_decode_ex(ctx, prompt, m2, b + 1, only, 0.2f * step, rng, t2, l2, h2)) {
+                        if (int rc = greedy_decode_ex(ctx, prompt, m2, b + 1, only, 0.2f * step, rng, t2, l2, h2,
+                                                      want_lps)) {
                             return rc == T2_ERR_ABORTED ? rc : -4;
                         }
                         const std::string txt = text_of(t2[b]);
@@ -1054,7 +1075,7 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                     }
                     if (!bad && !hot_skip[b]) {
                         int n_changed = 0;
-                        const std::string merged = t2_hot_merge(r.seg.text, text_of(hot_toks[b]), hot_list, n_changed);
+                        const std::string merged = t2_hot_merge(r.seg.text, text_of(hot_toks[b]), hot, n_changed);
                         if (n_changed > 0) {
                             r.seg.text   = merged;
                             r.seg.flags |= T2_SEG_HOTWORD;
@@ -1066,7 +1087,7 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                         r.need_split = true; // redone later; no alignment needed now
                     } else {
                         if (bad) {
-                            r.seg.tokens = t2_guard_trim_tokens(r.seg.tokens, &r.seg.logprobs);
+                            r.seg.tokens = t2_guard_trim_tokens(r.seg.tokens, want_lps ? &r.seg.logprobs : nullptr);
                             r.seg.text   = text_of(r.seg.tokens);
                             r.seg.flags |= T2_SEG_TRIMMED;
                         }
@@ -1102,7 +1123,9 @@ static int run_greedy(t2_context * ctx, const t2_full_params & params, const flo
                                     r.need_split = true;
                                 }
                             }
-                            word_logprobs(vocab, r.seg, r.words, r.word_lp);
+                            if (want_lps) {
+                                word_logprobs(vocab, r.seg, r.words, r.word_lp);
+                            }
                         }
                     }
                 }

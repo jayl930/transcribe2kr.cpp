@@ -6,6 +6,7 @@
 #include "t2-audio.h"
 #include "t2-context.h"
 #include "t2-coreml-rule.h"
+#include "t2-guard.h"
 #include "t2-mel.h"
 #include "t2-silero.h"
 #include "t2-unicode.h"
@@ -857,6 +858,110 @@ static void test_coreml_rule() {
     CHECK(best_s == 0.1);
 }
 
+static void test_hot_near_miss() {
+    // The expected values are those of the comparison that split both strings again for every pair.
+    struct hot_case {
+        const char * word, * hot;
+        bool         near, exact;
+    };
+    const hot_case cases[] = {
+        { "김민수", "김민수", false, true },
+        { "김민수가", "김민수", false, true },
+        { "김민수님께서는", "김민수", false, true },
+        { "김인수", "김민수", true, false },
+        { "김인수는", "김민수", true, false },
+        { "김민", "김민수", true, false },
+        { "박지훈", "김민수", false, false },
+        { "온프라미스에서", "온프레미스", true, false },
+        { "온프레미즈를", "온프레미스", true, false },
+        { "안녕하세요", "온프레미스", false, false },
+        { "글로드", "클로드", true, false },
+        { "Kubernetes,", "Kubernetes", false, true },
+        { "kubernetis", "Kubernetes", true, false },
+        { "KUBERNETES", "Kubernetes", false, true },
+        { "cloud", "Claude", true, false },
+        { "클로드", "Claude", false, false },
+        { "Cuber", "Kubernetes", false, false },
+        // fewer than three letters in the hotword, or none in the word
+        { "수", "수", false, false },
+        { "AI", "AI", false, false },
+        { "...", "김민수", false, false },
+        { "", "김민수", false, false },
+    };
+    for (const auto & c : cases) {
+        bool exact = !c.exact;
+        const bool near = t2_hot_near_miss(t2_hot_letters(c.word), t2_hot_letters(c.hot), exact);
+        if (near != c.near || exact != c.exact) {
+            fprintf(stderr, "'%s' and '%s': near %d, exact %d\n", c.word, c.hot, near, exact);
+        }
+        CHECK(near == c.near);
+        CHECK(exact == c.exact);
+    }
+}
+
+static void test_hot_list() {
+    t2_hot_list hot;
+    CHECK(!hot.set(nullptr, 3) && hot.words.empty()); // nothing before, nothing now
+    const char * first[] = { "김민수", nullptr, "", "Claude" };
+    CHECK(hot.set(first, 4));
+    CHECK((hot.words == std::vector<std::string>{ "김민수", "Claude" }));
+    CHECK(hot.letters.size() == 2 && hot.letters[0] == t2_hot_letters("김민수") && hot.letters[1] == t2_hot_letters("claude"));
+    hot.tokens = { { 1, 2 }, { 3 } };
+
+    // the same strings at other addresses keep what was made from them
+    const std::string a = "김민수", b = "Claude";
+    const char * same[] = { a.c_str(), b.c_str() };
+    CHECK(!hot.set(same, 2) && hot.tokens.size() == 2);
+
+    // the same addresses with other strings don't
+    char word[] = "Claude";
+    const char * reused[] = { a.c_str(), word };
+    CHECK(!hot.set(reused, 2));
+    memcpy(word, "Clause", sizeof(word));
+    CHECK(hot.set(reused, 2));
+    CHECK(hot.tokens.empty() && hot.words[1] == "Clause" && hot.letters[1] == t2_hot_letters("Clause"));
+
+    // neither does another order, a shorter list or an empty one
+    const char * swapped[] = { word, a.c_str() };
+    hot.tokens = { { 1, 2 }, { 3 } };
+    CHECK(hot.set(swapped, 2) && hot.tokens.empty() && hot.letters[1] == t2_hot_letters("김민수"));
+    CHECK(hot.set(swapped, 1) && hot.words.size() == 1 && hot.letters.size() == 1);
+    CHECK(hot.set(nullptr, 0) && hot.words.empty() && hot.letters.empty());
+}
+
+static void test_hot_merge() {
+    const char * words[] = { "김민수", "온프레미스" };
+    t2_hot_list hot;
+    hot.set(words, 2);
+    int n = -1;
+    // nothing is taken from a stretch of changed words when one of them isn't a near miss
+    CHECK(t2_hot_merge("어제 김인수가 온프라미스 서버를 봤다", "오늘 김민수가 온프레미스 서버를 봤다", hot, n) ==
+          "어제 김인수가 온프라미스 서버를 봤다");
+    CHECK(n == 0);
+    // otherwise only the near misses are replaced
+    CHECK(t2_hot_merge("어제 회의에서 김인수가 온프라미스 서버를 봤다", "오늘 회의에서 김민수가 온프레미스 서버를 봤다", hot, n) ==
+          "어제 회의에서 김민수가 온프레미스 서버를 봤다");
+    CHECK(n == 1);
+    // other hotwords, other replacements
+    hot.set(words + 1, 1);
+    CHECK(t2_hot_merge("김인수가 그 온프라미스 서버를", "김민수가 그 온프레미스 서버를", hot, n) ==
+          "김인수가 그 온프레미스 서버를");
+    CHECK(n == 1);
+    hot.set(nullptr, 0);
+    CHECK(t2_hot_merge("김인수가", "김민수가", hot, n) == "김인수가" && n == 0);
+}
+
+static void test_skip_logprobs() {
+    CHECK(!t2_full_default_params().skip_logprobs);
+    // the loop guard cuts the same tokens without their log-probs
+    const std::vector<int32_t> tokens = { 5, 7, 8, 7, 8, 7, 8, 7, 8, 9 };
+    std::vector<float> lps = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const auto with = t2_guard_trim_tokens(tokens, &lps);
+    CHECK((with == std::vector<int32_t>{ 5, 7, 8, 9 }));
+    CHECK((lps == std::vector<float>{ 0, 1, 2, 9 }));
+    CHECK(t2_guard_trim_tokens(tokens, nullptr) == with);
+}
+
 int main() {
     test_greedy_token();
     test_beam_candidates();
@@ -882,6 +987,10 @@ int main() {
     test_resample();
     test_word_boundaries();
     test_coreml_rule();
+    test_hot_near_miss();
+    test_hot_list();
+    test_hot_merge();
+    test_skip_logprobs();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

@@ -456,6 +456,75 @@ static bool test_ctc_rows(t2_context & ctx) {
     return true;
 }
 
+// What t2_full's greedy path relies on: for every chunk it defers, a projection after decoding equals the columns
+// of the full one, for the few classes of a short text too. Residuals of the encoder that ran elsewhere (Core ML)
+// take another path to the same projection, so both are checked. The chunks of a batch wait for it together.
+static bool test_deferred_ctc(t2_context & ctx) {
+    auto & rt = ctx.rt;
+    const auto & hp = ctx.model.hp;
+    const int vocab = hp.n_ctc_vocab;
+    const int frames[] = { 249, 1201, 3500 }; // the shortest chunk that is deferred has 32 encoder frames
+    if (t2_encoder_frames(ctx.model, frames[0]) != t2_enc_batch_min_frames || !t2_prepare_kv(rt, ctx.model, 3)) {
+        return false;
+    }
+    for (bool elsewhere : { false, true }) {
+        t2_encoder_out full[3], deferred[3];
+        for (int s = 0; s < 3; ++s) {
+            std::vector<float> mel((size_t) frames[s] * hp.n_mels);
+            for (size_t i = 0; i < mel.size(); ++i) {
+                mel[i] = (float) ((int) ((i * 7 + 5 * s) % 41) - 20) / 16.0f;
+            }
+            t2_enc_taps taps;
+            if (elsewhere) {
+                const size_t n = (size_t) t2_encoder_frames(ctx.model, frames[s]) * hp.n_enc_state;
+                for (auto * v : { &taps.last, &taps.ts, &taps.bnd }) {
+                    v->resize(n);
+                    for (size_t i = 0; i < n; ++i) {
+                        (*v)[i] = (float) ((int) ((i * 11 + 3 * s) % 53) - 26) / 32.0f;
+                    }
+                }
+            }
+            t2_enc_taps copy = taps; // each call takes its residuals over
+            if (!t2_encode(rt, ctx.model, mel.data(), frames[s], T2_ALIGN_OUT_BOUNDARY, s, 1, full[s], {}, nullptr, false,
+                           &taps) ||
+                !t2_encode(rt, ctx.model, mel.data(), frames[s], T2_ALIGN_OUT_BOUNDARY, s, 1, deferred[s], {}, nullptr, true,
+                           &copy) ||
+                full[s].n_ctc != vocab || deferred[s].bnd_logits != full[s].bnd_logits) {
+                fprintf(stderr, "Unexpected encoder output for a deferred chunk of %d frames\n", frames[s]);
+                return false;
+            }
+        }
+        for (int s = 0; s < 3; ++s) {
+            for (int count : { 2, 5, 9, 70 }) {
+                std::vector<int32_t> ids;
+                for (int i = 0; i < count; ++i) {
+                    ids.push_back(i * (vocab - 1) / (count - 1));
+                }
+                // a decoder step in between, as when a chunk before this one is decoded again
+                const int32_t token = ctx.vocab.decoder_start_id;
+                std::vector<float> logits;
+                if (!t2_decode(rt, ctx.model, &token, 1, 0, 1, logits) ||
+                    !t2_project_ctc(rt, ctx.model, deferred[s], ids)) {
+                    return false;
+                }
+                const auto & d = deferred[s];
+                for (int t = 0; t < full[s].n_enc; ++t) {
+                    for (int i = 0; i < count; ++i) {
+                        const float expected = full[s].ctc_logits[(size_t) t * vocab + ids[i]];
+                        const float actual = d.ctc_logits[(size_t) t * d.n_ctc + (d.n_ctc == vocab ? ids[i] : i)];
+                        if (actual != expected) {
+                            fprintf(stderr, "Deferred CTC, %d frames, %d classes, frame %d class %d: expected %g, got %g\n",
+                                    frames[s], count, t, ids[i], expected, actual);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 static bool test_alignment_progress(t2_context & ctx) {
     // Exercise forced alignment across groups, including a final chunk too
     // short for two mel frames. Only the first two chunks reach the encoder.
@@ -503,6 +572,7 @@ int main(int argc, char ** argv) {
     }
     std::vector<std::vector<float>> reference(131);
     if (!test_kv_reorder(*ctx) || !test_stream_reservation(*ctx) || !test_ctc_rows(*ctx) ||
+        !test_deferred_ctc(*ctx) ||
         !test_encode_batch(*ctx) || !run(*ctx, false, reference)) {
         return 1;
     }

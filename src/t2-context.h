@@ -7,6 +7,7 @@
 #include "transcribe2.h"
 
 #include "t2-align.h"
+#include "t2-guard.h"
 #include "t2-model.h"
 #include "t2-tokenizer.h"
 
@@ -38,6 +39,10 @@ struct t2_context {
     std::vector<std::string>   unaligned;
     std::string                align_error;
     bool                       has_align_error = false;
+
+    // (transcribe2kr) the hotwords of the last greedy run, for the next one with the same strings. The tokens are
+    // made with `vocab`, which never changes after t2_init_from_file.
+    t2_hot_list hot;
 
     // (transcribe2kr) abort polling for the current run
     bool (*abort_cb)(void *) = nullptr;
