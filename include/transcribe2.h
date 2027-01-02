@@ -130,6 +130,9 @@ struct t2_full_params {
     float          hotword_bias;            // log-prob reward for a whole hotword, spread over its tokens (8.0)
     t2_abort_callback abort_callback;       // optional: stop within one decoder step (see t2_abort_callback)
     void *            abort_user_data;
+    bool           skip_logprobs;           // for a caller that reads no log-probabilities: don't compute them, the
+                                            // *_logprob getters then return NAN; text, times and flags stay the
+                                            // same (false)
 };
 
 // segment flags (transcribe2kr): what the loop guard detected and what it did
@@ -176,8 +179,8 @@ T2_API double       t2_full_get_segment_t0(struct t2_context * ctx, int i_segmen
 T2_API double       t2_full_get_segment_t1(struct t2_context * ctx, int i_segment);
 T2_API int          t2_full_n_tokens(struct t2_context * ctx, int i_segment);      // generated tokens (no prompt)
 T2_API int          t2_full_get_token_id(struct t2_context * ctx, int i_segment, int i_token);
-// (transcribe2kr) log-probability of each generated token (greedy decoding; NAN otherwise), their mean per
-// segment, the guard flags of a segment, and whether a person should check it (any loop was detected)
+// (transcribe2kr) log-probability of each generated token (greedy decoding without skip_logprobs; NAN otherwise),
+// their mean per segment, the guard flags of a segment, and whether a person should check it (any loop was detected)
 T2_API float        t2_full_get_token_logprob(struct t2_context * ctx, int i_segment, int i_token);
 T2_API float        t2_full_get_segment_avg_logprob(struct t2_context * ctx, int i_segment);
 T2_API int          t2_full_get_segment_flags(struct t2_context * ctx, int i_segment);
@@ -188,7 +191,8 @@ T2_API int          t2_full_n_words(struct t2_context * ctx);
 T2_API const char * t2_full_get_word_text(struct t2_context * ctx, int i_word);
 T2_API double       t2_full_get_word_t0(struct t2_context * ctx, int i_word); // seconds
 T2_API double       t2_full_get_word_t1(struct t2_context * ctx, int i_word);
-// (transcribe2kr) mean token log-probability of a word (NAN if its tokens could not be matched) and its segment
+// (transcribe2kr) mean token log-probability of a word (NAN with skip_logprobs, or if its tokens could not be
+// matched) and its segment
 T2_API float        t2_full_get_word_avg_logprob(struct t2_context * ctx, int i_word);
 T2_API int          t2_full_get_word_segment(struct t2_context * ctx, int i_word);
 // words that could not be aligned (e.g. text past the end of the audio in t2_align)

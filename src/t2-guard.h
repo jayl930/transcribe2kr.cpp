@@ -43,11 +43,27 @@ float t2_compression_ratio(const std::string & text);
 // keep one copy of every block of tokens repeated back to back (>= 4 copies, or >= 3 copies spanning >= 12 tokens)
 std::vector<int32_t> t2_guard_trim_tokens(const std::vector<int32_t> & tokens, std::vector<float> * logprobs);
 
-// (transcribe2kr) hotwords: is `word` a near miss of `hot` (similar spelling, compared on Hangul jamo / lowercase
-// characters; a word may carry a trailing particle), and is it already an exact match
-bool t2_hot_near_miss(const std::string & word, const std::string & hot, bool & exact);
+// (transcribe2kr) what hotwords and words are compared by: Hangul syllables split into jamo, ASCII lowercased,
+// punctuation dropped
+std::vector<uint32_t> t2_hot_letters(const std::string & s);
+
+// (transcribe2kr) the hotwords of a context and what is made from them once. Everything here depends on the strings
+// (and the tokens on the vocabulary, so a list belongs to one context).
+struct t2_hot_list {
+    std::vector<std::string>           words;
+    std::vector<std::vector<uint32_t>> letters; // t2_hot_letters of every word
+    std::vector<std::vector<int32_t>>  tokens;  // of every word, filled by the caller when first needed
+
+    // Take the caller's list, without its NULL and empty strings. When it holds the same strings in the same
+    // order as `words`, everything is kept; otherwise it is prepared anew, and `tokens` is emptied. True if anew.
+    bool set(const char * const * hotwords, int n_hotwords);
+};
+
+// (transcribe2kr) is a word a near miss of a hotword (similar spelling; a word may carry a trailing particle), and
+// is it already an exact match. Both are given by their t2_hot_letters.
+bool t2_hot_near_miss(const std::vector<uint32_t> & word, const std::vector<uint32_t> & hot, bool & exact);
 
 // merge a hotword-biased transcript into the plain one: only replacements whose new words contain a hotword
 // and whose old words are near misses of it are taken; everything else stays as the plain decode had it
-std::string t2_hot_merge(const std::string & plain, const std::string & biased, const std::vector<std::string> & hot,
+std::string t2_hot_merge(const std::string & plain, const std::string & biased, const t2_hot_list & hot,
                          int & n_changed);

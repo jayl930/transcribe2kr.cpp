@@ -153,8 +153,7 @@ static std::vector<uint32_t> codepoints(const std::string & s) {
     return out;
 }
 
-// Hangul syllables -> jamo; ASCII lowercased; punctuation dropped
-static std::vector<uint32_t> jamo(const std::string & s) {
+std::vector<uint32_t> t2_hot_letters(const std::string & s) {
     std::vector<uint32_t> out;
     for (uint32_t cp : codepoints(s)) {
         if (cp >= 0xAC00 && cp <= 0xD7A3) {
@@ -175,6 +174,25 @@ static std::vector<uint32_t> jamo(const std::string & s) {
     return out;
 }
 
+bool t2_hot_list::set(const char * const * hotwords, int n_hotwords) {
+    std::vector<std::string> list;
+    for (int i = 0; hotwords && i < n_hotwords; ++i) {
+        if (hotwords[i] && hotwords[i][0]) {
+            list.push_back(hotwords[i]);
+        }
+    }
+    if (list == words) {
+        return false;
+    }
+    words.swap(list);
+    letters.clear();
+    for (const auto & w : words) {
+        letters.push_back(t2_hot_letters(w));
+    }
+    tokens.clear();
+    return true;
+}
+
 static int edit_distance(const std::vector<uint32_t> & a, size_t na, const std::vector<uint32_t> & b) {
     std::vector<int> prev(b.size() + 1), cur(b.size() + 1);
     for (size_t j = 0; j <= b.size(); ++j) {
@@ -190,8 +208,7 @@ static int edit_distance(const std::vector<uint32_t> & a, size_t na, const std::
     return prev[b.size()];
 }
 
-bool t2_hot_near_miss(const std::string & word, const std::string & hot, bool & exact) {
-    const auto w = jamo(word), h = jamo(hot);
+bool t2_hot_near_miss(const std::vector<uint32_t> & w, const std::vector<uint32_t> & h, bool & exact) {
     exact = false;
     if (h.size() < 3 || w.empty()) {
         return false;
@@ -210,7 +227,7 @@ bool t2_hot_near_miss(const std::string & word, const std::string & hot, bool & 
     return best > 0 && best <= tol;
 }
 
-std::string t2_hot_merge(const std::string & plain, const std::string & biased, const std::vector<std::string> & hot,
+std::string t2_hot_merge(const std::string & plain, const std::string & biased, const t2_hot_list & hot,
                          int & n_changed) {
     n_changed = 0;
     const auto a = split_words(plain), b = split_words(biased);
@@ -245,18 +262,20 @@ std::string t2_hot_merge(const std::string & plain, const std::string & biased, 
         if (take) {
             bool has_hot = false;
             for (size_t k = j; k < j2 && !has_hot; ++k) {
-                for (const auto & h : hot) {
+                const auto word = t2_hot_letters(b[k]);
+                for (const auto & h : hot.letters) {
                     bool ex = false;
-                    t2_hot_near_miss(b[k], h, ex);
+                    t2_hot_near_miss(word, h, ex);
                     has_hot = has_hot || ex;
                 }
             }
             bool all_near = true;
             for (size_t k = i; k < i2 && all_near; ++k) {
                 bool near = false;
-                for (const auto & h : hot) {
+                const auto word = t2_hot_letters(a[k]);
+                for (const auto & h : hot.letters) {
                     bool ex = false;
-                    near = near || t2_hot_near_miss(a[k], h, ex);
+                    near = near || t2_hot_near_miss(word, h, ex);
                 }
                 all_near = near;
             }
