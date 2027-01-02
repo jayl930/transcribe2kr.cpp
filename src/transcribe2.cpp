@@ -118,6 +118,9 @@ struct t2_context * t2_init_from_file(const char * path_model, struct t2_context
         T2_LOG_WARN("%s: %s is not for this model, using the ggml encoder\n", __func__, params.coreml_encoder);
         rt.coreml.reset();
     }
+    if (rt.coreml) {
+        t2_coreml_set_fallback(rt.coreml.get(), ctx->model.has_encoder);
+    }
     // Without Core ML the encoder is needed right away, otherwise only if a chunk falls back to it.
     rt.map_encoder = [ctx] { return t2_model_map_encoder(ctx->model, t2_weights_buft(ctx->rt)); };
     if (!rt.coreml && !rt.map_encoder()) {
