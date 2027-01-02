@@ -3,6 +3,7 @@
 #include "t2-coreml.h"
 
 #include "t2-common.h"
+#include "t2-coreml-rule.h"
 #include "t2-model.h"
 
 #import <CoreML/CoreML.h>
@@ -10,14 +11,13 @@
 #include <algorithm>
 #include <cmath>
 #include <ctime>
-#include <limits>
 #include <map>
 
 struct t2_coreml {
     struct window {
         MLMultiArray * cos, * sin;
         // Fastest run of parts that ran before, and of parts just loaded: their first run takes longer.
-        double         best_s[2] = { std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity() };
+        double         best_s[2] = { t2_coreml_rule::UNKNOWN_S, t2_coreml_rule::UNKNOWN_S };
     };
     NSArray<NSURL *> *   urls;
     NSArray<MLModel *> * parts; // empty when rolling
@@ -29,14 +29,8 @@ struct t2_coreml {
     float                scale;                        // of the residuals in the models' outputs
     std::map<int, window> windows;                     // by length in encoder frames
     dispatch_queue_t     queue;
-    int                  n_failed = 0, n_slow = 0;
-    bool                 usable   = true;
+    t2_coreml_rule       rule;
 };
-
-// A run this many times slower than the best one of its window, and by this much, counts as slow.
-static constexpr double T2_COREML_SLOW_FACTOR = 3.0;
-static constexpr double T2_COREML_SLOW_MIN_S  = 0.3;
-static constexpr int    T2_COREML_MAX_STRIKES = 2;
 
 static double uptime_s() {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; // stands still while the Mac sleeps
@@ -172,7 +166,11 @@ bool t2_coreml_matches(const t2_coreml * cm, const t2_hparams & hp) {
 }
 
 bool t2_coreml_usable(const t2_coreml * cm) {
-    return cm && cm->usable;
+    return cm && cm->rule.usable;
+}
+
+void t2_coreml_set_fallback(t2_coreml * cm, bool has_encoder) {
+    cm->rule.has_fallback = has_encoder;
 }
 
 int t2_coreml_window(const t2_coreml * cm, int n_enc) {
@@ -333,25 +331,21 @@ static bool make_job(t2_coreml * cm, const t2_coreml_chunk & chunk, coreml_job &
     return true;
 }
 
-// Counts failures and slow runs, and gives up on the Neural Engine after a few in a row.
+// Tells the rule how a run went.
 static void note_result(t2_coreml * cm, bool ok, const std::vector<coreml_job> & jobs) {
-    if (!ok) {
-        cm->n_failed++;
-    }
-    for (size_t j = 0; ok && j < jobs.size(); ++j) {
-        const double seconds = jobs[j].seconds;
-        double &     best_s  = jobs[j].window->best_s[cm->rolling && j == 0];
-        if (seconds > T2_COREML_SLOW_FACTOR * best_s && seconds > best_s + T2_COREML_SLOW_MIN_S) {
-            cm->n_slow++; // the result is still good
-        } else {
-            cm->n_slow = 0;
-            best_s     = std::min(best_s, seconds);
+    const bool was_usable = cm->rule.usable;
+    if (ok) {
+        std::vector<t2_coreml_rule::chunk_time> times;
+        for (size_t j = 0; j < jobs.size(); ++j) {
+            times.push_back({ jobs[j].seconds, &jobs[j].window->best_s[cm->rolling && j == 0] });
         }
+        cm->rule.succeeded(times);
+    } else {
+        cm->rule.failed();
     }
-    if (cm->usable && std::max(cm->n_failed, cm->n_slow) >= T2_COREML_MAX_STRIKES) {
-        cm->usable = false;
+    if (was_usable && !cm->rule.usable) {
         T2_LOG_WARN("t2_coreml_encode: the Neural Engine %s repeatedly, using the ggml encoder from here on\n",
-                    cm->n_failed >= T2_COREML_MAX_STRIKES ? "failed" : "was slow");
+                    ok ? "was slow" : "failed");
     }
 }
 
@@ -382,7 +376,7 @@ bool t2_coreml_encode(t2_coreml * cm, const float * mel, int n_frames, int n_enc
 }
 
 bool t2_coreml_rolling(const t2_coreml * cm) {
-    return cm && cm->usable && cm->rolling;
+    return cm && cm->rule.usable && cm->rolling;
 }
 
 void t2_coreml_encode_group(t2_coreml * cm, const std::vector<t2_coreml_chunk> & chunks) {

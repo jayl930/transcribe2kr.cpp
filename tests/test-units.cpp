@@ -5,6 +5,7 @@
 #include "t2-align.h"
 #include "t2-audio.h"
 #include "t2-context.h"
+#include "t2-coreml-rule.h"
 #include "t2-mel.h"
 #include "t2-silero.h"
 #include "t2-unicode.h"
@@ -802,6 +803,60 @@ static void test_silero_push() {
 #endif
 }
 
+// Whether the Neural Engine is still used after these runs of chunks, in seconds. An empty run is one that failed.
+static bool coreml_stays(bool has_fallback, const std::vector<std::vector<double>> & runs) {
+    t2_coreml_rule rule;
+    rule.has_fallback = has_fallback;
+    double best_s = t2_coreml_rule::UNKNOWN_S;
+    for (const auto & run : runs) {
+        if (run.empty()) {
+            rule.failed();
+            continue;
+        }
+        std::vector<t2_coreml_rule::chunk_time> times;
+        for (double seconds : run) {
+            times.push_back({ seconds, &best_s });
+        }
+        rule.succeeded(times);
+    }
+    return rule.usable;
+}
+
+static void test_coreml_rule() {
+    const std::vector<double> ok = { 0.2 }, slow = { 1.0 }, failed = {};
+    // two in a row, and nothing in between
+    CHECK(coreml_stays(true, { ok, slow }));
+    CHECK(!coreml_stays(true, { ok, slow, slow }));
+    CHECK(coreml_stays(true, { ok, slow, ok, slow, ok }));
+    CHECK(coreml_stays(true, { failed }));
+    CHECK(!coreml_stays(true, { failed, failed }));
+    CHECK(coreml_stays(true, { failed, ok, failed, ok, failed }));
+    // a slow run worked as well
+    CHECK(coreml_stays(true, { ok, failed, slow, failed }));
+    // no encoder to go to
+    CHECK(coreml_stays(false, std::vector<std::vector<double>>(50, failed)));
+    std::vector<std::vector<double>> busy(50, slow);
+    busy.insert(busy.begin(), ok);
+    CHECK(coreml_stays(false, busy));
+    CHECK(!coreml_stays(true, busy));
+    // a group is one run, and isn't slow when some of it kept up
+    const std::vector<double> group(8, 1.0), mixed = { 1.0, 1.0, 0.2, 1.0, 1.0 };
+    CHECK(coreml_stays(true, { ok, group }));
+    CHECK(!coreml_stays(true, { ok, group, group }));
+    CHECK(coreml_stays(true, { ok, mixed, mixed, mixed }));
+    CHECK(coreml_stays(true, { ok, group, mixed, group }));
+    // neither many times slower nor a little in seconds is slow by itself
+    CHECK(coreml_stays(true, { { 0.05 }, { 0.3 }, { 0.3 }, { 0.3 } }));
+    CHECK(coreml_stays(true, { { 1.0 }, { 2.5 }, { 2.5 }, { 2.5 } }));
+    // the best time doesn't follow a slow run
+    t2_coreml_rule rule;
+    double best_s = 0.2;
+    rule.succeeded({ { 1.0, &best_s } });
+    CHECK(best_s == 0.2);
+    rule.succeeded({ { 0.1, &best_s } });
+    CHECK(best_s == 0.1);
+}
+
 int main() {
     test_greedy_token();
     test_beam_candidates();
@@ -826,6 +881,7 @@ int main() {
     test_wav_resample();
     test_resample();
     test_word_boundaries();
+    test_coreml_rule();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
